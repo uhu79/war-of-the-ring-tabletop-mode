@@ -4,7 +4,7 @@
 // entries + your own side-tagged ones), so it never leaks hidden info. Best suited
 // to async PvP (you return once and catch up); in rapid vs-AI/hotseat play it pops
 // each time the AI acts — easy to dismiss.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { GameState, Side } from '../engine/types';
 import { FACE } from './DiceTray';
 import { prettify } from './names';
@@ -18,7 +18,7 @@ const KIND_COLOR: Record<string, string> = {
 /** Small chip for the action die a logged step spent (so "which die" is visible). */
 function DieChip({ face }: { face: string }) {
   const f = FACE[face] ?? { label: face, bg: '#555' };
-  return <span style={{ background: f.bg, color: '#fff', borderRadius: 4, padding: '0 5px', fontSize: 9, fontWeight: 700, flexShrink: 0, alignSelf: 'flex-start', marginTop: 1 }}>{f.label}</span>;
+  return <span style={{ background: f.bg, color: '#fff', borderRadius: 4, padding: '1px 6px', fontSize: 11, fontWeight: 700, flexShrink: 0, alignSelf: 'center' }}>{f.label}</span>;
 }
 
 export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: GameState; yourTurn: boolean; you: Side | null; onOpenLog?: () => void; hold?: boolean }) {
@@ -26,6 +26,7 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
   // A logged card play the player tapped to enlarge — so they can read the card the
   // opponent (or AI) just played, including its "Play if…" legality, full-screen.
   const [zoom, setZoom] = useState<string | null>(null);
+  const [checked, setChecked] = useState<Set<number>>(new Set());
   // The client marks where the events the viewer didn't cause begin (oppLogStart).
   const start = (view as unknown as { oppLogStart?: number }).oppLogStart;
   const items = (typeof start === 'number' && view.log.length > start) ? view.log.slice(start) : [];
@@ -44,6 +45,11 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
   // reaches its cap every block starts at much the same index, so a dismissed one hid
   // all the ones after it.
   const block = items[0]?.seq ?? -1;
+
+  useEffect(() => {
+    setChecked(new Set());
+  }, [block]);
+
   if (!yourTurn || oppActions.length === 0 || block === dismissed || view.pendingChoice || view.pendingCombat || hold) return null;
   const dismiss = () => setDismissed(block);
   const oppName = you === 'fp' ? 'Shadow' : you === 'shadow' ? 'Free Peoples' : 'the opponent';
@@ -60,23 +66,87 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
   // (The Hunt that a Fellowship move triggers is the Free Peoples' Action too.)
   const ownTail = lead.some((e) => e.kind === 'combat' || (you && e.actor === you) || (you === 'fp' && e.kind === 'hunt')) ? lead : [];
   const theirs = items.slice(ownTail.length);
-  const row = (e: (typeof items)[number], i: number) => (
-    <li key={i} style={{ fontSize: 13, padding: '3px 0', borderBottom: '1px solid #2a2418', display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-      <span style={{ flexShrink: 0, fontSize: 9, fontWeight: 700, textTransform: 'uppercase', color: KIND_COLOR[e.kind] ?? '#998', width: 58, marginTop: 1 }}>{e.kind}</span>
-      {e.die && <DieChip face={e.die} />}
-      <span style={{ flex: 1 }}>{prettify(e.msg, e.actor)}</span>
-      {/* If this entry was a card play, let the player enlarge that card to read
-          its effect and "Play if…" legality (card plays are open information). */}
-      {e.card && <button style={viewCardBtn} onClick={() => setZoom(e.card!)} title="View this card">🔍 card</button>}
-    </li>
-  );
+
+  const toggleCheck = (idx: number) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const allChecked = items.length === 0 || items.every((_, idx) => checked.has(idx));
+
+  const row = (e: (typeof items)[number], i: number) => {
+    const isChecked = checked.has(i);
+    return (
+      <li
+        key={i}
+        onClick={() => toggleCheck(i)}
+        style={{
+          fontSize: 15,
+          padding: '8px 10px',
+          borderBottom: '1px solid #2a2418',
+          display: 'flex',
+          gap: 10,
+          alignItems: 'center',
+          cursor: 'pointer',
+          background: isChecked ? 'rgba(90, 74, 42, 0.25)' : 'transparent',
+          borderRadius: 6,
+          userSelect: 'none',
+        }}
+      >
+        <input
+          type="checkbox"
+          checked={isChecked}
+          onChange={() => toggleCheck(i)}
+          onClick={(ev) => ev.stopPropagation()}
+          style={{ width: 18, height: 18, cursor: 'pointer', accentColor: '#d49b4c', flexShrink: 0 }}
+        />
+        <span style={{
+          flexShrink: 0,
+          fontSize: 10,
+          fontWeight: 700,
+          textTransform: 'uppercase',
+          color: KIND_COLOR[e.kind] ?? '#998',
+          width: 62,
+        }}>
+          {e.kind}
+        </span>
+        {e.die && <DieChip face={e.die} />}
+        <span style={{
+          flex: 1,
+          lineHeight: 1.4,
+          color: isChecked ? '#aaa' : '#f0e9d8',
+          textDecoration: isChecked ? 'line-through' : 'none',
+        }}>
+          {prettify(e.msg, e.actor)}
+        </span>
+        {/* If this entry was a card play, let the player enlarge that card to read
+            its effect and "Play if…" legality (card plays are open information). */}
+        {e.card && (
+          <button
+            style={viewCardBtn}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              setZoom(e.card!);
+            }}
+            title="View this card"
+          >
+            🔍 card
+          </button>
+        )}
+      </li>
+    );
+  };
 
   return (
     <>
-      <div style={backdrop} onClick={dismiss}>
+      <div style={backdrop} onClick={allChecked ? dismiss : undefined}>
         <div style={card} onClick={(e) => e.stopPropagation()}>
-          <div style={{ fontSize: 13, color: '#e6b85a', fontVariant: 'small-caps', letterSpacing: 1, marginBottom: 8 }}>
-            {ownTail.length ? 'While you waited' : `While you waited — what ${oppName} did`}
+          <div style={{ fontSize: 16, color: '#e6b85a', fontVariant: 'small-caps', letterSpacing: 1.5, marginBottom: 12, fontWeight: 700 }}>
+            {ownTail.length ? 'WHILE YOU WAITED' : `WHILE YOU WAITED — WHAT ${oppName.toUpperCase()} DID`}
           </div>
           <div style={{ maxHeight: '55vh', overflowY: 'auto', textAlign: 'left' }}>
             {ownTail.length > 0 && <>
@@ -86,11 +156,54 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
             </>}
             <ul style={list}>{theirs.map((e, i) => row(e, ownTail.length + i))}</ul>
           </div>
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16, alignItems: 'center' }}>
             {/* "Skip the middleman and just bring up the log" (player report) — jump
                 straight to the full game log from the recap. */}
-            {onOpenLog && <button style={{ ...btn, marginLeft: 0 }} onClick={() => { dismiss(); onOpenLog(); }}>📜 Full log</button>}
-            <button style={{ ...btn, marginLeft: 0 }} onClick={dismiss}>Continue</button>
+            {onOpenLog && (
+              <button
+                style={{ ...btn, marginTop: 0, marginLeft: 0 }}
+                onClick={() => { dismiss(); onOpenLog(); }}
+              >
+                📜 Full log
+              </button>
+            )}
+            {!allChecked && (
+              <button
+                style={{
+                  ...btn,
+                  marginTop: 0,
+                  marginLeft: 0,
+                  background: '#2c261e',
+                  borderColor: '#88744a',
+                  color: '#e6c88a',
+                  fontSize: 13,
+                  padding: '7px 14px',
+                }}
+                onClick={() => {
+                  setChecked(new Set(items.map((_, idx) => idx)));
+                  dismiss();
+                }}
+              >
+                Mark all & Continue
+              </button>
+            )}
+            <button
+              style={{
+                ...btn,
+                marginTop: 0,
+                marginLeft: 0,
+                opacity: allChecked ? 1 : 0.45,
+                cursor: allChecked ? 'pointer' : 'not-allowed',
+                background: allChecked ? '#5a4a2a' : '#2a241b',
+                borderColor: allChecked ? '#d49b4c' : '#554',
+                color: allChecked ? '#fff' : '#888',
+                fontWeight: 700,
+              }}
+              disabled={!allChecked}
+              onClick={allChecked ? dismiss : undefined}
+            >
+              Continue
+            </button>
           </div>
         </div>
       </div>
@@ -101,12 +214,12 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
   );
 }
 
-const subhead: React.CSSProperties = { fontSize: 11, color: '#b9b29c', textTransform: 'uppercase', letterSpacing: 0.5, margin: '2px 0 2px' };
+const subhead: React.CSSProperties = { fontSize: 12, color: '#ffe4a8', textTransform: 'uppercase', letterSpacing: 0.8, fontWeight: 700, margin: '8px 0 4px' };
 const list: React.CSSProperties = { listStyle: 'none', margin: 0, padding: 0 };
-const viewCardBtn: React.CSSProperties = { flexShrink: 0, alignSelf: 'flex-start', marginTop: 1, fontSize: 10, padding: '1px 6px', background: '#2e2a1f', color: '#d8cfa8', border: '1px solid #5a4a2a', borderRadius: 4, cursor: 'pointer', whiteSpace: 'nowrap' };
+const viewCardBtn: React.CSSProperties = { flexShrink: 0, alignSelf: 'center', fontSize: 12, padding: '3px 8px', background: '#2e2a1f', color: '#d8cfa8', border: '1px solid #5a4a2a', borderRadius: 4, cursor: 'pointer', whiteSpace: 'nowrap' };
 // Dimmed like every other click-outside-to-dismiss dialog: the layer swallows the
 // click that closes it, and the dimming is what tells the player so. (An undimmed
 // recap was tried and reverted as inconsistent — player report 52480o0f4f1e242r.)
 const backdrop: React.CSSProperties = { position: 'fixed', inset: 0, background: 'rgba(8,6,3,0.62)', display: 'grid', placeItems: 'center', zIndex: 56 };
-const card: React.CSSProperties = { background: '#1c1710', color: '#eee', fontFamily: 'system-ui', padding: '16px 22px', borderRadius: 12, border: '1px solid #5a4a2a', minWidth: 340, maxWidth: 520, boxShadow: '0 8px 40px #000' };
-const btn: React.CSSProperties = { marginTop: 12, padding: '7px 22px', background: '#3a3326', color: '#f0e9d8', border: '1px solid #6a5', borderRadius: 6, cursor: 'pointer', fontSize: 14, display: 'block', marginLeft: 'auto' };
+const card: React.CSSProperties = { background: '#1c1710', color: '#eee', fontFamily: 'system-ui', padding: '22px 26px', borderRadius: 14, border: '2px solid #90753c', minWidth: 400, maxWidth: 680, width: '92%', boxShadow: '0 16px 48px #000c' };
+const btn: React.CSSProperties = { padding: '9px 20px', background: '#3a3326', color: '#f0e9d8', border: '1px solid #6a5', borderRadius: 6, cursor: 'pointer', fontSize: 14 };

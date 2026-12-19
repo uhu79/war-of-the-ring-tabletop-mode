@@ -370,6 +370,15 @@ export function TabletopKioskOverlay({
     });
   }, [activePrompt, activeMidDrawPromptId, activeRecoverTurn, midDrawPrompt, onResyncOpeningHand, recoverWizardTurn, snapshot.enabled, wizardRunning]);
 
+  useEffect(() => {
+    if (!snapshot.enabled || !aiSide || !onResyncOpeningHand || openingHandSynced || wizardRunning || activePrompt !== null) return;
+    if (view?.turn !== 1) return;
+    setOpeningStatus('');
+    clearPrompts();
+    setPromptQueue(buildOpeningHandPrompts(aiSide));
+    setWizardRunning(true);
+  }, [snapshot.enabled, aiSide, onResyncOpeningHand, openingHandSynced, wizardRunning, activePrompt, view?.turn]);
+
   // Reset Mode B transient states when turn/phase/choice changes
   const prevStateSig = useRef<string>('');
   const pendingKind = view?.pendingChoice?.kind ?? '';

@@ -14,7 +14,7 @@ All custom logic lives in `src/tabletop/`. The table below tracks the minimal ho
 | `src/engine/phases.ts` | `drawEventCards` | Draws a scanned card from the matching side/deck when it is in that deck. |
 | `src/engine/handlers/index.ts` | `drawCard` | Draws a scanned card from the matching side/deck when it is in that deck. |
 | `src/play/PlayPage.tsx` | `PlayPage` | Mounts the opt-in tabletop kiosk overlay with the local AI side, game view, legal actions, and submit handler. |
-| `src/online/localClient.ts` | `runAI` | Adds a blind-slot callout after an AI Event card is actually played. |
+| `src/online/localClient.ts` | `commitAppliedAction` | Adds a blind-slot callout when an AI card is played or removed from hand. |
 | `src/online/localClient.ts` | `applyLocalAction` | Queues turn-recovery and single-card mid-turn draw prompts for targeted resync. |
 | `src/online/localClient.ts` | `resyncOpeningHand` | Resyncs opening or turn-recovery scans into the matching hands and persists the local save. |
 

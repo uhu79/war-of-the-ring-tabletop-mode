@@ -1,6 +1,12 @@
 import { EVENT_BY_ID } from '../engine/data';
 import type { Deck, DieFace, GameState, Side } from '../engine/types';
-import { advancePrompt, getActivePrompt } from './prompts';
+import {
+  advancePrompt,
+  buildAiPlayedSlotPrompt,
+  enqueuePrompt,
+  getActivePrompt,
+  getPendingAiPlayedCardIds,
+} from './prompts';
 
 export type TileRef = { std: number } | { spec: string };
 
@@ -148,6 +154,32 @@ export function consumeAiHandSlot(cardId: string): { slotIndex: number } | null 
   if (slotIndex < 0) return null;
   aiHandSlots.splice(slotIndex, 1);
   return { slotIndex };
+}
+
+export function enqueueAiPlayedSlot(
+  side: Side,
+  cardId: string,
+  handBefore?: readonly string[],
+): boolean {
+  if (!tabletopOverrideQueue.enabled) return false;
+  const card = EVENT_BY_ID[cardId];
+  if (!card) return false;
+  let slotIndex = aiHandSlots.indexOf(cardId);
+  if (slotIndex < 0 && handBefore) {
+    slotIndex = handBefore.indexOf(cardId);
+  }
+  if (slotIndex < 0) {
+    slotIndex = 0;
+  }
+  const deck = card.deck === 'Character' ? 'character' : 'strategy';
+  enqueuePrompt(buildAiPlayedSlotPrompt(
+    side,
+    slotIndex,
+    cardId,
+    card.name,
+    deck,
+  ));
+  return true;
 }
 
 export function reconcileDeckMismatch(
@@ -368,8 +400,9 @@ export function pruneStaleDrawSwaps(state: GameState, aiSide: Side | null): void
   tabletopOverrideQueue.cardDraws.splice(0, tabletopOverrideQueue.cardDraws.length, ...kept);
   if (aiSide) {
     const aiHand = new Set(state.cards[aiSide].hand);
+    const pendingAiCards = new Set(getPendingAiPlayedCardIds());
     aiHandSlots.splice(0, aiHandSlots.length,
-      ...aiHandSlots.filter((cardId) => aiHand.has(cardId)));
+      ...aiHandSlots.filter((cardId) => aiHand.has(cardId) || pendingAiCards.has(cardId)));
   }
 }
 

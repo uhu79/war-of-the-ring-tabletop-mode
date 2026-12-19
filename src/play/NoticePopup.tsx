@@ -3,6 +3,7 @@
 // seq; PlayPage tracks the highest seq shown (so the opponent's recap can wait for
 // this to be acknowledged) and each notice pops exactly once. Waits until no
 // decision is pending so it never sits over a choice modal.
+import { useState } from 'react';
 import type { GameState } from '../engine/types';
 import { CDie } from './combatDice';
 
@@ -22,6 +23,8 @@ export const noticePending = (view: GameState, seen: number): boolean =>
 export function NoticePopup({ view, seen, onSeen }: { view: GameState; seen: number; onSeen: (seq: number) => void }) {
   const notices = view.notices ?? [];
   const fresh = notices.filter((n) => n.seq > seen);
+  const [checked, setChecked] = useState<Set<number>>(new Set());
+
   if (!noticePending(view, seen)) return null;
   const maxSeq = Math.max(...fresh.map((n) => n.seq));
   const dismiss = () => onSeen(maxSeq);
@@ -32,18 +35,95 @@ export function NoticePopup({ view, seen, onSeen }: { view: GameState; seen: num
   const titles = new Set(fresh.map((n) => n.title ?? ''));
   const heading = titles.size === 1 ? ([...titles][0] || 'Take Note') : 'Take Note';
 
+  const toggleCheck = (seq: number) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(seq)) next.delete(seq);
+      else next.add(seq);
+      return next;
+    });
+  };
+
+  const allChecked = fresh.every((n) => checked.has(n.seq));
+
   return (
-    <div style={backdrop} onClick={dismiss}>
+    <div style={backdrop} onClick={allChecked ? dismiss : undefined}>
       <div style={card} onClick={(e) => e.stopPropagation()}>
-        <div style={{ fontSize: 13, color: '#e6b85a', fontVariant: 'small-caps', letterSpacing: 1, marginBottom: 8 }}>
-          ⚑ {heading}
+        <div style={{ fontSize: 16, color: '#e6b85a', fontVariant: 'small-caps', letterSpacing: 1.5, marginBottom: 12, fontWeight: 700 }}>
+          ⚑ {heading.toUpperCase()}
         </div>
         <ul style={{ listStyle: 'none', margin: 0, padding: 0, textAlign: 'left' }}>
-          {fresh.map((n) => (
-            <li key={n.seq} style={{ fontSize: 14, padding: '4px 0', lineHeight: 1.4 }}><NoticeText msg={n.msg} /></li>
-          ))}
+          {fresh.map((n) => {
+            const isChecked = checked.has(n.seq);
+            return (
+              <li
+                key={n.seq}
+                onClick={() => toggleCheck(n.seq)}
+                style={{
+                  fontSize: 15,
+                  padding: '8px 12px',
+                  lineHeight: 1.45,
+                  display: 'flex',
+                  gap: 12,
+                  alignItems: 'center',
+                  cursor: 'pointer',
+                  background: isChecked ? 'rgba(90, 74, 42, 0.25)' : 'transparent',
+                  borderRadius: 6,
+                  margin: '4px 0',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={isChecked}
+                  onChange={() => toggleCheck(n.seq)}
+                  onClick={(ev) => ev.stopPropagation()}
+                  style={{ width: 18, height: 18, cursor: 'pointer', accentColor: '#d49b4c', flexShrink: 0 }}
+                />
+                <span style={{ flex: 1, color: isChecked ? '#bbb' : '#f0e9d8', textDecoration: isChecked ? 'line-through' : 'none' }}>
+                  <NoticeText msg={n.msg} />
+                </span>
+              </li>
+            );
+          })}
         </ul>
-        <button style={btn} onClick={dismiss}>OK</button>
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
+          {!allChecked && fresh.length > 1 && (
+            <button
+              style={{
+                ...btn,
+                marginTop: 0,
+                background: '#2c261e',
+                borderColor: '#88744a',
+                color: '#e6c88a',
+                fontSize: 13,
+                padding: '7px 14px',
+              }}
+              onClick={() => {
+                setChecked(new Set(fresh.map((n) => n.seq)));
+                dismiss();
+              }}
+            >
+              Mark all & Continue
+            </button>
+          )}
+          <button
+            style={{
+              ...btn,
+              marginTop: 0,
+              opacity: allChecked ? 1 : 0.45,
+              cursor: allChecked ? 'pointer' : 'not-allowed',
+              background: allChecked ? '#5a4a2a' : '#2a241b',
+              borderColor: allChecked ? '#d49b4c' : '#554',
+              color: allChecked ? '#fff' : '#888',
+              fontWeight: 700,
+            }}
+            disabled={!allChecked}
+            onClick={allChecked ? dismiss : undefined}
+          >
+            Continue
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -85,5 +165,5 @@ export function NoticeText({ msg }: { msg: string }) {
 }
 
 const backdrop: React.CSSProperties = { position: 'fixed', inset: 0, background: 'rgba(8,6,3,0.6)', display: 'grid', placeItems: 'center', zIndex: 55 };
-const card: React.CSSProperties = { background: '#1c1710', color: '#eee', fontFamily: 'system-ui', padding: '16px 22px', borderRadius: 12, border: '1px solid #5a4a2a', minWidth: 300, maxWidth: 440, boxShadow: '0 8px 40px #000', textAlign: 'center' };
-const btn: React.CSSProperties = { marginTop: 12, padding: '7px 22px', background: '#3a3326', color: '#f0e9d8', border: '1px solid #6a5', borderRadius: 6, cursor: 'pointer', fontSize: 14 };
+const card: React.CSSProperties = { background: '#1c1710', color: '#eee', fontFamily: 'system-ui', padding: '22px 26px', borderRadius: 14, border: '2px solid #90753c', minWidth: 400, maxWidth: 640, width: '92%', boxShadow: '0 16px 48px #000c', textAlign: 'center' };
+const btn: React.CSSProperties = { padding: '9px 20px', background: '#3a3326', color: '#f0e9d8', border: '1px solid #6a5', borderRadius: 6, cursor: 'pointer', fontSize: 14 };

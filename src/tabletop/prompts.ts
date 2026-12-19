@@ -61,6 +61,12 @@ export function getPromptQueueCount(): number {
   return Math.max(0, promptQueue.length - 1);
 }
 
+export function getPendingAiPlayedCardIds(): string[] {
+  return promptQueue
+    .filter((prompt): prompt is AiPlayedSlotPrompt => prompt.kind === 'ai_played_slot')
+    .map((prompt) => prompt.cardId);
+}
+
 export function hasSeenPromptId(promptId: string): boolean {
   return seenPromptIds.has(promptId);
 }

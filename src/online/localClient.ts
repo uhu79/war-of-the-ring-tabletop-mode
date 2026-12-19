@@ -19,8 +19,8 @@ import { saveLocalGame, clearLocalGame, type LocalSave } from './localSave';
 import { EVENT_BY_ID } from '../engine/data';
 import { setTabletopBridgeGameId } from '../tabletop/bridgeClient';
 import {
-  consumeAiHandSlot,
   applyPendingDrawSwap,
+  enqueueAiPlayedSlot,
   setPhysicalActionRollApplier,
   setPhysicalCombatRollQueuedHandler,
   getPhysicalDiceConfig,
@@ -35,15 +35,16 @@ import {
   tabletopOverrideQueue,
 } from '../tabletop/overrides';
 import {
-  buildAiPlayedSlotPrompt,
   buildMidTurnDrawPrompt,
   buildRecoverDrawPrompts,
   buildRollActionDicePrompt,
   buildRollCombatDicePrompt,
   clearPrompts,
   enqueuePrompt,
+  getActivePrompt,
   hasSeenPromptId,
   setPromptClearHandler,
+  subscribePrompts,
 } from '../tabletop/prompts';
 
 const other = (s: Side): Side => (s === 'fp' ? 'shadow' : 'fp');
@@ -264,6 +265,15 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       shadow: new Set(beforeState.cards.shadow.hand),
     };
     state = afterState;
+
+    if (aiSide && tabletopOverrideQueue.enabled) {
+      for (const cardId of beforeState.cards[aiSide].hand) {
+        if (!state.cards[aiSide].hand.includes(cardId)) {
+          enqueueAiPlayedSlot(aiSide, cardId, beforeState.cards[aiSide].hand);
+        }
+      }
+    }
+
     pruneStaleDrawSwaps(state, aiSide);
     if (!tabletopOverrideQueue.enabled) return;
     enqueuePhysicalRollPrompts(state.log.filter((entry) => entry.seq > previousLogSeq));
@@ -310,14 +320,12 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       })();
       const missing = missingPhysicalCombatRolls(beforeState, previewState);
       if (missing.length > 0) {
-        const aiHadCard = !!(actor === aiSide && action.kind === 'playEvent'
-          && beforeState.cards[actor].hand.includes(action.cardId));
         pendingCombatReplay = {
           beforeState,
           action,
           actor,
           promptIds: new Set(missing.map((roll) => roll.id)),
-          aiHadCard,
+          aiHadCard: false,
           marksBefore: resultMarks(beforeState),
         };
         state = beforeState;
@@ -335,21 +343,6 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     return true;
   };
 
-  const enqueueAiPlayedSlot = (action: WotrAction, actor: Side, aiHadCard: boolean): void => {
-    if (!aiHadCard || action.kind !== 'playEvent' || state.cards[actor].hand.includes(action.cardId)) return;
-    const card = EVENT_BY_ID[action.cardId];
-    const slot = consumeAiHandSlot(action.cardId);
-    if (card && slot) {
-      enqueuePrompt(buildAiPlayedSlotPrompt(
-        actor,
-        slot.slotIndex,
-        action.cardId,
-        card.name,
-        card.deck === 'Character' ? 'character' : 'strategy',
-      ));
-    }
-  };
-
   // Let the AI take every turn that is its own until control returns to the human
   // (or the game ends). Guarded against a stall so it can never loop forever.
   const runAI = (): void => {
@@ -364,12 +357,11 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       if (actor !== aiSide) break;
       if (tabletopOverrideQueue.enabled
         && [...pendingActionRolls.values()].some((roll) => roll.side === actor)) break;
+      if (tabletopOverrideQueue.enabled && getActivePrompt() !== null) break;
       const legal = wotrAdapter.legalActions(state, actor);
       if (legal.length === 0) break;
       const action = chooseAction(state, actor, legal, aiRng);
-      const aiHadCard = action.kind === 'playEvent' && state.cards[actor].hand.includes(action.cardId);
       if (!applyLocalAction(action, actor)) break;
-      enqueueAiPlayedSlot(action, actor, aiHadCard);
     }
   };
 
@@ -403,7 +395,6 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     }
     pendingCombatReplay = null;
     commitAppliedAction(pending.beforeState, afterState);
-    enqueueAiPlayedSlot(pending.action, pending.actor, pending.aiHadCard);
     if (aiSide && pending.actor === human) oppLogSeq = tailSeq();
     if (aiSide && resultMarks(state) !== pending.marksBefore
       && wotrAdapter.currentActor(state) === aiSide) aiHeld = true;
@@ -430,6 +421,12 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     if (!pendingCombatReplay) return;
     pendingCombatReplay = null;
     notifyStateListeners();
+  });
+  subscribePrompts(() => {
+    if (tabletopOverrideQueue.enabled && getActivePrompt() === null && aiSide && wotrAdapter.currentActor(state) === aiSide) {
+      runAI();
+      notifyStateListeners();
+    }
   });
 
   const actionFaceNames: Record<DieFace, string> = {
