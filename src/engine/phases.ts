@@ -18,6 +18,7 @@ import { REGIONS, sideOfNation, EVENT_BY_ID, followOptions } from './data';
 import { log, sideDoes, sufferCorruption } from './log';
 import { canPlayCard } from './handlers/registry';
 import { eligibleGuides, fellowshipPhaseHasChoice } from './fellowship';
+import { peekCardDraw, takeCardDraw } from '../tabletop/overrides';
 
 const opponent = (s: Side): Side => (s === 'fp' ? 'shadow' : 'fp');
 
@@ -45,7 +46,9 @@ export function drawEventCards(state: GameState, side: Side): void {
   const p = state.cards[side];
   const got: string[] = [];
   for (const deck of ['character', 'strategy'] as Deck[]) {
-    const top = p.draw[deck].shift();
+    const forced = peekCardDraw(side, deck);
+    const index = forced ? p.draw[deck].indexOf(forced) : -1;
+    const top = index >= 0 ? (takeCardDraw(side, deck), p.draw[deck].splice(index, 1)[0]) : p.draw[deck].shift();
     if (top) { p.hand.push(top); got.push(deck === 'character' ? 'Character' : 'Strategy'); }
   }
   // One line per side, so a hand that grows is always traceable to something the log

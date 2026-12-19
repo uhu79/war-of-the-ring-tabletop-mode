@@ -1,0 +1,190 @@
+import type { Deck, Side } from '../engine/types';
+
+export interface ScanCardPrompt {
+  id: string;
+  kind: 'scan_card';
+  side: Side;
+  deck: Deck;
+  blind: boolean;
+  label: string;
+  step?: string;
+  mismatch?: {
+    playedId: string;
+    playedName: string;
+    deck: Deck;
+  };
+}
+
+export interface AiPlayedSlotPrompt {
+  id: string;
+  kind: 'ai_played_slot';
+  side: Side;
+  slotIndex: number;
+  cardId: string;
+  cardName: string;
+  deck: Deck;
+  label: string;
+}
+
+export interface RollActionDicePrompt {
+  id: string;
+  kind: 'roll_action_dice';
+  side: Side;
+  count: number;
+  label: string;
+}
+
+export interface RollCombatDicePrompt {
+  id: string;
+  kind: 'roll_combat_dice';
+  side: Side;
+  count: number;
+  label: string;
+}
+
+export type TabletopPrompt = ScanCardPrompt | AiPlayedSlotPrompt | RollActionDicePrompt | RollCombatDicePrompt;
+
+const promptQueue: TabletopPrompt[] = [];
+const seenPromptIds = new Set<string>();
+const listeners = new Set<() => void>();
+let clearHandler: (() => void) | null = null;
+
+function publish(): void {
+  for (const listener of listeners) listener();
+}
+
+export function getActivePrompt(): TabletopPrompt | null {
+  return promptQueue[0] ?? null;
+}
+
+export function getPromptQueueCount(): number {
+  return Math.max(0, promptQueue.length - 1);
+}
+
+export function hasSeenPromptId(promptId: string): boolean {
+  return seenPromptIds.has(promptId);
+}
+
+export function setPromptClearHandler(handler: (() => void) | null): void {
+  clearHandler = handler;
+}
+
+export function subscribePrompts(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function setPromptQueue(prompts: TabletopPrompt[]): void {
+  promptQueue.length = 0;
+  for (const prompt of prompts) {
+    if (seenPromptIds.has(prompt.id)) continue;
+    seenPromptIds.add(prompt.id);
+    promptQueue.push({ ...prompt });
+  }
+  publish();
+}
+
+export function enqueuePrompt(prompt: TabletopPrompt): void {
+  if (seenPromptIds.has(prompt.id)) return;
+  seenPromptIds.add(prompt.id);
+  promptQueue.push({ ...prompt });
+  publish();
+}
+
+export function replaceActivePrompt(prompt: TabletopPrompt): void {
+  if (promptQueue.length === 0) return;
+  if (seenPromptIds.has(prompt.id) && promptQueue[0]?.id !== prompt.id) return;
+  seenPromptIds.add(prompt.id);
+  promptQueue[0] = { ...prompt };
+  publish();
+}
+
+export function hasQueuedHandSyncWizard(): boolean {
+  return promptQueue.some((prompt) =>
+    prompt.kind === 'scan_card' && (prompt.id.startsWith('opening-') || prompt.id.startsWith('recover-draw-')));
+}
+
+export function advancePrompt(): TabletopPrompt | null {
+  promptQueue.shift();
+  publish();
+  return getActivePrompt();
+}
+
+export function clearPrompts(): void {
+  promptQueue.length = 0;
+  seenPromptIds.clear();
+  clearHandler?.();
+  publish();
+}
+
+export function buildOpeningHandPrompts(aiSide: Side): TabletopPrompt[] {
+  const humanSide: Side = aiSide === 'fp' ? 'shadow' : 'fp';
+  const steps: ScanCardPrompt[] = [
+    { id: 'opening-ai-character', kind: 'scan_card', side: aiSide, deck: 'character', blind: true, label: 'Scan 1 AI Character Event card (blind)', step: '1/4' },
+    { id: 'opening-ai-strategy', kind: 'scan_card', side: aiSide, deck: 'strategy', blind: true, label: 'Scan 1 AI Strategy Event card (blind)', step: '2/4' },
+    { id: 'opening-human-character', kind: 'scan_card', side: humanSide, deck: 'character', blind: false, label: 'Scan 1 Human Character Event card', step: '3/4' },
+    { id: 'opening-human-strategy', kind: 'scan_card', side: humanSide, deck: 'strategy', blind: false, label: 'Scan 1 Human Strategy Event card', step: '4/4' },
+  ];
+  return steps;
+}
+
+export function buildRecoverDrawPrompts(aiSide: Side, turn: number): TabletopPrompt[] {
+  const steps: ScanCardPrompt[] = [
+    { id: `recover-draw-${turn}-ai-character`, kind: 'scan_card', side: aiSide, deck: 'character', blind: true, label: 'Scan 1 AI Character Event card (blind)', step: '1/4' },
+    { id: `recover-draw-${turn}-ai-strategy`, kind: 'scan_card', side: aiSide, deck: 'strategy', blind: true, label: 'Scan 1 AI Strategy Event card (blind)', step: '2/4' },
+    { id: `recover-draw-${turn}-fp-character`, kind: 'scan_card', side: 'fp', deck: 'character', blind: false, label: 'Scan 1 Free Peoples Character Event card', step: '3/4' },
+    { id: `recover-draw-${turn}-fp-strategy`, kind: 'scan_card', side: 'fp', deck: 'strategy', blind: false, label: 'Scan 1 Free Peoples Strategy Event card', step: '4/4' },
+  ];
+  return steps;
+}
+
+export function buildMidTurnDrawPrompt(side: Side, deck: Deck, id: string, blind: boolean): TabletopPrompt {
+  return {
+    id,
+    kind: 'scan_card',
+    side,
+    deck,
+    blind,
+    label: `Scan ${blind ? 'AI' : side === 'fp' ? 'Free Peoples' : 'Shadow'} ${deck === 'character' ? 'Character' : 'Strategy'} Event card`,
+    step: '1/1',
+  };
+}
+
+export function buildAiPlayedSlotPrompt(
+  side: Side,
+  slotIndex: number,
+  cardId: string,
+  cardName: string,
+  deck: Deck,
+): TabletopPrompt {
+  return {
+    id: `ai-played-slot-${slotIndex}-${cardId}`,
+    kind: 'ai_played_slot',
+    side,
+    slotIndex,
+    cardId,
+    cardName,
+    deck,
+    label: `AI played Slot #${slotIndex + 1} (${slotIndex + 1} from left) — ${cardName}. Pull it from the AI's hand and slide remaining cards left.`,
+  };
+}
+
+export function buildRollActionDicePrompt(side: Side, count: number, id: string): RollActionDicePrompt {
+  return {
+    id,
+    kind: 'roll_action_dice',
+    side,
+    count,
+    label: `Roll ${count} Action ${count === 1 ? 'die' : 'dice'} for ${side === 'fp' ? 'Free Peoples' : 'Shadow'}`,
+  };
+}
+
+export function buildRollCombatDicePrompt(side: Side, count: number, id: string): RollCombatDicePrompt {
+  return {
+    id,
+    kind: 'roll_combat_dice',
+    side,
+    count,
+    label: `Roll ${count} Combat ${count === 1 ? 'die' : 'dice'} for ${side === 'fp' ? 'Free Peoples' : 'Shadow'}`,
+  };
+}

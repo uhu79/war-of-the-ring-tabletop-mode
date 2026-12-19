@@ -1,0 +1,9 @@
+# Raw scans & generated feature index
+data/cards_base_110/
+data/hunt_tiles_base_24/
+data/orb_index.pkl
+
+# Runtime logs & Python cache
+data/scan_events.jsonl
+__pycache__/
+.venv/

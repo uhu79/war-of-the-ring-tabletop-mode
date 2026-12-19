@@ -14,6 +14,7 @@ import { fellowshipDieSkipsHuntBox, wornWithSorrowActive } from './persistent';
 import { withRng } from './rng';
 import { settlementController, armySide, heldShadowStronghold, fellowshipRegion } from './armies';
 import { log, shedCorruption, sufferCorruption } from './log';
+import { peekHuntTile, takeHuntTile, takeHuntRoll, type TileRef } from '../tabletop/overrides';
 
 /** Begin revealing the Fellowship (rulebook p.39): if it has Progress to spend, pause
  *  for the FP to choose where the figure moves (the `revealMove` choice — the move,
@@ -69,8 +70,6 @@ export const HUNT_RESOLUTION_CHOICES: ReadonlySet<string> = new Set(['huntDamage
 export const huntResolutionPending = (state: GameState): boolean =>
   !!state.pendingChoice && HUNT_RESOLUTION_CHOICES.has(state.pendingChoice.kind);
 
-type TileRef = { std: number } | { spec: string };
-
 /** Draw one tile from the active Hunt Pool — standard tiles (indices) PLUS any
  *  special tiles in the pool (card ids; present only once the Fellowship is on
  *  the Mordor Track). When the combined pool empties, the drawn STANDARD tiles
@@ -85,7 +84,9 @@ function drawTile(state: GameState): { tile: HuntTileDef; ref: TileRef } {
   }
   const n = h.pool.length + h.specialsInPool.length;
   if (n === 0) return { tile: STANDARD_TILE_LIST[0]!, ref: { std: 0 } }; // exhausted safety net
-  const pick = withRng(state, (rng) => rng.int(n));
+  const forced = peekHuntTile();
+  const forcedIndex = forced ? ('std' in forced ? h.pool.indexOf(forced.std) : h.specialsInPool.indexOf(forced.spec)) : -1;
+  const pick = forcedIndex >= 0 && forced ? (takeHuntTile(), 'std' in forced ? forcedIndex : h.pool.length + forcedIndex) : withRng(state, (rng) => rng.int(n));
   if (pick < h.pool.length) {
     const idx = h.pool.splice(pick, 1)[0]!;
     h.drawn.push(idx);
@@ -561,12 +562,13 @@ export function resolveHunt(state: GameState, dieEnters = true): void {
 /** Roll the Hunt dice (each hits on 6+ after the box bonus; 1 always fails) plus the
  *  allowed re-rolls, and draw on a success. */
 function huntRoll(state: GameState, level: number, bonus: number, rerolls: number): void {
+  const override = takeHuntRoll(level, rerolls);
   const { successes, dice, rerollDice } = withRng(state, (rng) => {
     const faces: number[] = [], rfaces: number[] = [];
     let hits = 0;
     const failedIdx: number[] = [];
-    for (let i = 0; i < level; i++) { const d = rng.rollDie(6); faces.push(d); if (d !== 1 && d + bonus >= 6) hits++; else failedIdx.push(i); }
-    for (let i = 0; i < Math.min(rerolls, failedIdx.length); i++) { const d = rng.rollDie(6); rfaces.push(d); if (d !== 1 && d + bonus >= 6) hits++; }
+    for (let i = 0; i < level; i++) { const d = override?.dice[i] ?? rng.rollDie(6); faces.push(d); if (d !== 1 && d + bonus >= 6) hits++; else failedIdx.push(i); }
+    for (let i = 0; i < Math.min(rerolls, failedIdx.length); i++) { const d = override?.rerollDice[i] ?? rng.rollDie(6); rfaces.push(d); if (d !== 1 && d + bonus >= 6) hits++; }
     return { successes: hits, dice: faces, rerollDice: rfaces };
   });
   state.hunt.lastRoll = { level, bonus, dice, rerolls: rerollDice, successes, mordor: false };

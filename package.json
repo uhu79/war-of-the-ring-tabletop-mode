@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "tabletop:bridge": "vite-node src/tabletop/bridgeServer.ts",
     "tournament": "vite-node scripts/tournament.mjs",
     "prebuild": "node scripts/check-install.mjs",
     "build": "node scripts/copy-dev-assets.mjs && vite build && node scripts/strip-images-from-dist.mjs",

@@ -3,6 +3,7 @@
 import type { DieFace, GameState, Side } from './types';
 import { withRng } from './rng';
 import { BASE_DICE } from './setup';
+import { takeActionRoll } from '../tabletop/overrides';
 
 // 6 faces per physical die.
 export const FP_DIE_FACES: DieFace[] = ['character', 'character', 'armyMuster', 'muster', 'event', 'will'];
@@ -28,6 +29,8 @@ export function poolSize(state: GameState, side: Side): number {
 
 /** Roll a side's available pool (count minus any dice held in the Hunt Box). */
 export function rollPool(state: GameState, side: Side, count: number): DieFace[] {
+  const override = takeActionRoll(side, count);
+  if (override) return override;
   const faces = side === 'fp' ? FP_DIE_FACES : SHADOW_DIE_FACES;
   return withRng(state, (rng) => Array.from({ length: count }, () => rng.pick(faces)));
 }

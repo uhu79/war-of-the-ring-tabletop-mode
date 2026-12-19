@@ -10,12 +10,41 @@ import { createGame } from '../engine/setup';
 import { wotrAdapter, startGame } from '../adapter/wotrAdapter';
 import { chooseAction } from '../ai/wotrAI';
 import { log } from '../engine/log';
-import type { GameState, Side } from '../engine/types';
+import type { DieFace, GameState, Side } from '../engine/types';
 import type { WotrAction } from '../adapter/wotrAction';
 import type { GameClientApi, ViewResult } from './gameClient';
 import { applyCombatScenario } from '../devtabs/combatScenario';
 import { applyMordorScenario } from '../devtabs/mordorScenario';
 import { saveLocalGame, clearLocalGame, type LocalSave } from './localSave';
+import { EVENT_BY_ID } from '../engine/data';
+import { setTabletopBridgeGameId } from '../tabletop/bridgeClient';
+import {
+  consumeAiHandSlot,
+  applyPendingDrawSwap,
+  setPhysicalActionRollApplier,
+  setPhysicalCombatRollQueuedHandler,
+  getPhysicalDiceConfig,
+  snapshotTabletopOverrideQueue,
+  restoreTabletopOverrideQueue,
+  recordPendingDrawSwap,
+  rememberRecoverDraws,
+  resyncOpeningHand as resyncOpeningHandState,
+  resyncRecoverDraws,
+  pruneStaleDrawSwaps,
+  resetTabletopCardTracking,
+  tabletopOverrideQueue,
+} from '../tabletop/overrides';
+import {
+  buildAiPlayedSlotPrompt,
+  buildMidTurnDrawPrompt,
+  buildRecoverDrawPrompts,
+  buildRollActionDicePrompt,
+  buildRollCombatDicePrompt,
+  clearPrompts,
+  enqueuePrompt,
+  hasSeenPromptId,
+  setPromptClearHandler,
+} from '../tabletop/prompts';
 
 const other = (s: Side): Side => (s === 'fp' ? 'shadow' : 'fp');
 const sideName = (s: Side): string => (s === 'fp' ? 'Free Peoples' : 'Shadow');
@@ -35,8 +64,16 @@ const drawTotal = (s: GameState): number =>
 const fingerprint = (s: GameState): string => `${s.rngState}|${drawTotal(s)}`;
 
 export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mordor'; aiSide?: Side; resume?: LocalSave } = {}): GameClientApi {
+  setPhysicalCombatRollQueuedHandler(null);
+  setPromptClearHandler(null);
+  clearPrompts();
   const resume = opts.resume ?? null;
+  if (!resume) resetTabletopCardTracking();
   let state: GameState = resume ? resume.state : startGame(createGame({ seed }));
+  const stateListeners = new Set<() => void>();
+  const notifyStateListeners = (): void => {
+    for (const listener of stateListeners) listener();
+  };
   if (!resume && opts.scenario === 'combat') state = applyCombatScenario(state);
   if (!resume && opts.scenario === 'mordor') state = applyMordorScenario(state);
   const aiSide = resume ? resume.aiSide : (opts.aiSide ?? null);  // the side the AI plays (null = hotseat)
@@ -70,6 +107,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
   // The name this game's whole log is kept under in the browser (src/play/fullLog.ts);
   // carried in the save so a resumed game finds it again.
   const logKey = resume?.logKey ?? `local:${seed}:${Date.now().toString(36)}`;
+  setTabletopBridgeGameId(logKey);
 
   // Move-receipt times (feature F): the local mirror of the server's
   // dbf_log_times. The CLIENT stamps its own clock whenever the log grows —
@@ -98,6 +136,17 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       aiRng: aiRng.serialize(), oppLogStart: entriesThrough(oppLogSeq), oppLogSeq, turn: state.turn, logTimes, logKey,
     });
   };
+  const resyncOpeningHandForClient = aiSide
+    ? (turn?: number, promptId?: string) => {
+      const result = promptId
+        ? applyPendingDrawSwap(state, promptId, aiSide)
+        : turn === undefined
+          ? resyncOpeningHandState(state, aiSide)
+          : resyncRecoverDraws(state, aiSide, turn);
+      persistNow();
+      return result;
+    }
+    : undefined;
 
   // The AI waits while the human has a result of their own action still to see — a card's
   // roll, a Hunt tile, a battle's outcome. It used to reply inside the same submit, so the
@@ -109,19 +158,323 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
   const resultMarks = (s: GameState): string =>
     `${(s.notices ?? []).reduce((m, n) => Math.max(m, n.seq), 0)}/${(s.hunt.draws ?? []).reduce((m, d) => Math.max(m, d.seq), 0)}/${s.lastBattle?.seq ?? 0}`;
 
+  let midDrawPromptSequence = 0;
+  const pendingActionRolls = new Map<string, {
+    side: Side;
+    turn: number;
+    logSeq: number;
+    count: number;
+    huntBoxBase: number;
+  }>();
+  const queuedRollPromptIds = new Set<string>();
+  let pendingCombatReplay: {
+    beforeState: GameState;
+    action: WotrAction;
+    actor: Side;
+    promptIds: Set<string>;
+    aiHadCard: boolean;
+    marksBefore: string;
+  } | null = null;
+  const enqueuePhysicalRollPrompts = (entries: readonly GameState['log'][number][]): void => {
+    if (!tabletopOverrideQueue.enabled) return;
+    const diceConfig = getPhysicalDiceConfig();
+    const enqueueActionPrompt = (
+      entry: GameState['log'][number],
+      side: Side,
+      count: number,
+      huntBoxBase = 0,
+    ): void => {
+      const id = `action-roll-${entry.seq}-${side}`;
+      const shouldPrompt = aiSide && side === aiSide ? diceConfig.actionDice.ai : diceConfig.actionDice.human;
+      if (count <= 0 || !shouldPrompt || queuedRollPromptIds.has(id) || hasSeenPromptId(id)) return;
+      queuedRollPromptIds.add(id);
+      pendingActionRolls.set(id, { side, turn: entry.turn, logSeq: entry.seq, count, huntBoxBase });
+      enqueuePrompt(buildRollActionDicePrompt(side, count, id));
+    };
+
+    for (const entry of entries) {
+      const payload = entry.payload;
+      if (!payload || typeof payload !== 'object') continue;
+      const data = payload as Record<string, unknown>;
+      if (entry.kind === 'roll') {
+        const fpDice = data.fp;
+        if (Array.isArray(fpDice)) enqueueActionPrompt(entry, 'fp', fpDice.length);
+
+        const shadowDice = data.shadow;
+        const eyes = typeof data.eyes === 'number' ? data.eyes : 0;
+        const shadowCount = Array.isArray(shadowDice) ? shadowDice.length + eyes : 0;
+        if (shadowCount > 0) {
+          const huntBoxAfterRoll = typeof data.huntBox === 'number' ? data.huntBox : state.hunt.box;
+          enqueueActionPrompt(entry, 'shadow', shadowCount, huntBoxAfterRoll - eyes);
+        }
+      }
+    }
+  };
+
+  const missingPhysicalCombatRolls = (
+    beforeState: GameState,
+    afterState: GameState,
+  ): Array<{ id: string; side: Side; count: number }> => {
+    if (!tabletopOverrideQueue.enabled) return [];
+    const config = getPhysicalDiceConfig().combatDice;
+    const shouldPrompt = (side: Side): boolean =>
+      aiSide && side === aiSide ? config.ai : config.human;
+    const queued = [...tabletopOverrideQueue.combatRolls];
+    const missing: Array<{ id: string; side: Side; count: number }> = [];
+    const previousSeq = beforeState.log[beforeState.log.length - 1]?.seq ?? 0;
+    for (const entry of afterState.log) {
+      if (entry.seq <= previousSeq || entry.kind !== 'combat' || !entry.payload || typeof entry.payload !== 'object') continue;
+      const data = entry.payload as Record<string, unknown>;
+      if (data.attackerSide !== 'fp' && data.attackerSide !== 'shadow') continue;
+      const attackerSide = data.attackerSide;
+      const defenderSide: Side = attackerSide === 'fp' ? 'shadow' : 'fp';
+      const attacker = data.attacker;
+      const defender = data.defender;
+      if (!attacker || typeof attacker !== 'object' || !defender || typeof defender !== 'object') continue;
+      const rolls: Array<{ side: Side; count: number }> = [
+        { side: attackerSide, count: Array.isArray((attacker as Record<string, unknown>).dice)
+          ? ((attacker as Record<string, unknown>).dice as unknown[]).length : 0 },
+        { side: defenderSide, count: Array.isArray((defender as Record<string, unknown>).dice)
+          ? ((defender as Record<string, unknown>).dice as unknown[]).length : 0 },
+      ];
+      for (const roll of rolls) {
+        if (roll.count <= 0 || !shouldPrompt(roll.side)) continue;
+        const id = `combat-roll-${entry.seq}-${roll.side}-${roll.count}`;
+        const queuedIndex = queued.findIndex((item) => item.side === roll.side && item.count === roll.count);
+        if (queuedIndex >= 0) {
+          queued.splice(queuedIndex, 1);
+          queuedRollPromptIds.add(id);
+          continue;
+        }
+        if (queuedRollPromptIds.has(id) || hasSeenPromptId(id)) {
+          queuedRollPromptIds.add(id);
+          continue;
+        }
+        missing.push({ id, side: roll.side, count: roll.count });
+      }
+    }
+    return missing;
+  };
+
+  const commitAppliedAction = (beforeState: GameState, afterState: GameState): void => {
+    const previousTurn = beforeState.turn;
+    const previousLogSeq = beforeState.log[beforeState.log.length - 1]?.seq ?? 0;
+    const handsBefore = {
+      fp: new Set(beforeState.cards.fp.hand),
+      shadow: new Set(beforeState.cards.shadow.hand),
+    };
+    state = afterState;
+    pruneStaleDrawSwaps(state, aiSide);
+    if (!tabletopOverrideQueue.enabled) return;
+    enqueuePhysicalRollPrompts(state.log.filter((entry) => entry.seq > previousLogSeq));
+    if (!aiSide) return;
+    const turnAdvanced = state.turn > previousTurn;
+    const recoverDrawIds = new Set<string>();
+    if (turnAdvanced) {
+      for (const side of ['fp', 'shadow'] as Side[]) {
+        for (const cardId of state.cards[side].hand.slice(-2)) {
+          if (!handsBefore[side].has(cardId)) recoverDrawIds.add(cardId);
+        }
+      }
+    }
+
+    for (const side of ['fp', 'shadow'] as Side[]) {
+      for (const cardId of state.cards[side].hand) {
+        if (handsBefore[side].has(cardId) || recoverDrawIds.has(cardId)) continue;
+        const card = EVENT_BY_ID[cardId];
+        if (!card || (card.side === 'Shadow') !== (side === 'shadow')) continue;
+        const deck = card.deck === 'Character' ? 'character' : 'strategy';
+        const promptId = `mid-turn-draw-${state.turn}-${++midDrawPromptSequence}`;
+        recordPendingDrawSwap(promptId, side, deck, cardId);
+        enqueuePrompt(buildMidTurnDrawPrompt(side, deck, promptId, side === aiSide));
+      }
+    }
+    if (turnAdvanced) {
+      rememberRecoverDraws(state, state.turn);
+      for (const prompt of buildRecoverDrawPrompts(aiSide, state.turn)) enqueuePrompt(prompt);
+    }
+  };
+
+  const applyLocalAction = (action: WotrAction, actor: Side): boolean => {
+    const beforeState = clone(state);
+    const diceConfig = getPhysicalDiceConfig().combatDice;
+    const hasPhysicalCombatDice = tabletopOverrideQueue.enabled && (diceConfig.human || diceConfig.ai);
+    if (hasPhysicalCombatDice) {
+      const overrideSnapshot = snapshotTabletopOverrideQueue();
+      const previewState = (() => {
+        try {
+          return wotrAdapter.applyAction(clone(beforeState), action, actor);
+        } finally {
+          restoreTabletopOverrideQueue(overrideSnapshot);
+        }
+      })();
+      const missing = missingPhysicalCombatRolls(beforeState, previewState);
+      if (missing.length > 0) {
+        const aiHadCard = !!(actor === aiSide && action.kind === 'playEvent'
+          && beforeState.cards[actor].hand.includes(action.cardId));
+        pendingCombatReplay = {
+          beforeState,
+          action,
+          actor,
+          promptIds: new Set(missing.map((roll) => roll.id)),
+          aiHadCard,
+          marksBefore: resultMarks(beforeState),
+        };
+        state = beforeState;
+        for (const roll of missing) {
+          queuedRollPromptIds.add(roll.id);
+          enqueuePrompt(buildRollCombatDicePrompt(roll.side, roll.count, roll.id));
+        }
+        notifyStateListeners();
+        return false;
+      }
+    }
+
+    const afterState = wotrAdapter.applyAction(clone(beforeState), action, actor);
+    commitAppliedAction(beforeState, afterState);
+    return true;
+  };
+
+  const enqueueAiPlayedSlot = (action: WotrAction, actor: Side, aiHadCard: boolean): void => {
+    if (!aiHadCard || action.kind !== 'playEvent' || state.cards[actor].hand.includes(action.cardId)) return;
+    const card = EVENT_BY_ID[action.cardId];
+    const slot = consumeAiHandSlot(action.cardId);
+    if (card && slot) {
+      enqueuePrompt(buildAiPlayedSlotPrompt(
+        actor,
+        slot.slotIndex,
+        action.cardId,
+        card.name,
+        card.deck === 'Character' ? 'character' : 'strategy',
+      ));
+    }
+  };
+
   // Let the AI take every turn that is its own until control returns to the human
   // (or the game ends). Guarded against a stall so it can never loop forever.
   const runAI = (): void => {
-    if (!aiSide || aiHeld) return;
+    if (!aiSide || aiHeld || pendingCombatReplay) return;
+    if (!tabletopOverrideQueue.enabled) {
+      pendingActionRolls.clear();
+    }
     let guard = 0;
     while (!wotrAdapter.result?.(state) && guard++ < 2000) {
+      if (pendingCombatReplay) break;
       const actor = wotrAdapter.currentActor(state) as Side | null;
       if (actor !== aiSide) break;
+      if (tabletopOverrideQueue.enabled
+        && [...pendingActionRolls.values()].some((roll) => roll.side === actor)) break;
       const legal = wotrAdapter.legalActions(state, actor);
       if (legal.length === 0) break;
-      state = wotrAdapter.applyAction(state, chooseAction(state, actor, legal, aiRng), actor);
+      const action = chooseAction(state, actor, legal, aiRng);
+      const aiHadCard = action.kind === 'playEvent' && state.cards[actor].hand.includes(action.cardId);
+      if (!applyLocalAction(action, actor)) break;
+      enqueueAiPlayedSlot(action, actor, aiHadCard);
     }
   };
+
+  const replayPendingCombatAction = (): void => {
+    const pending = pendingCombatReplay;
+    if (!pending) return;
+    const overrideSnapshot = snapshotTabletopOverrideQueue();
+    const previewState = (() => {
+      try {
+        return wotrAdapter.applyAction(clone(pending.beforeState), pending.action, pending.actor);
+      } finally {
+        restoreTabletopOverrideQueue(overrideSnapshot);
+      }
+    })();
+    const missing = missingPhysicalCombatRolls(pending.beforeState, previewState);
+    if (missing.length > 0) {
+      pending.promptIds = new Set(missing.map((roll) => roll.id));
+      for (const roll of missing) {
+        queuedRollPromptIds.add(roll.id);
+        enqueuePrompt(buildRollCombatDicePrompt(roll.side, roll.count, roll.id));
+      }
+      return;
+    }
+
+    let afterState: GameState;
+    try {
+      afterState = wotrAdapter.applyAction(clone(pending.beforeState), pending.action, pending.actor);
+    } catch (error) {
+      restoreTabletopOverrideQueue(overrideSnapshot);
+      throw error;
+    }
+    pendingCombatReplay = null;
+    commitAppliedAction(pending.beforeState, afterState);
+    enqueueAiPlayedSlot(pending.action, pending.actor, pending.aiHadCard);
+    if (aiSide && pending.actor === human) oppLogSeq = tailSeq();
+    if (aiSide && resultMarks(state) !== pending.marksBefore
+      && wotrAdapter.currentActor(state) === aiSide) aiHeld = true;
+    runAI();
+    stampNow();
+    persistNow();
+    notifyStateListeners();
+  };
+
+  setPhysicalCombatRollQueuedHandler((promptId) => {
+    const pending = pendingCombatReplay;
+    if (!pending || !pending.promptIds.delete(promptId)) return;
+    if (pending.promptIds.size === 0) {
+      try {
+        replayPendingCombatAction();
+      } catch (error) {
+        pending.promptIds.add(promptId);
+        throw error;
+      }
+    }
+  });
+  setPromptClearHandler(() => {
+    pendingActionRolls.clear();
+    if (!pendingCombatReplay) return;
+    pendingCombatReplay = null;
+    notifyStateListeners();
+  });
+
+  const actionFaceNames: Record<DieFace, string> = {
+    character: 'Character',
+    army: 'Army',
+    muster: 'Muster',
+    event: 'Event',
+    armyMuster: 'Army/Muster',
+    will: 'Will of the West',
+    eye: 'Eye',
+  };
+  setPhysicalActionRollApplier((promptId, side, dice) => {
+    const pending = pendingActionRolls.get(promptId);
+    if (!pending || pending.side !== side || pending.count !== dice.length) {
+      throw new Error('This Action Dice prompt no longer matches a pending roll.');
+    }
+    if (state.turn !== pending.turn) throw new Error('This Action Dice prompt is from an earlier turn.');
+    const entry = state.log.find((logEntry) => logEntry.seq === pending.logSeq);
+    if (!entry || entry.kind !== 'roll' || !entry.payload || typeof entry.payload !== 'object') {
+      throw new Error('The Action Dice roll is no longer available to update.');
+    }
+
+    const physicalEyes = side === 'shadow' ? dice.filter((face) => face === 'eye').length : 0;
+    state.dice[side] = side === 'shadow' ? dice.filter((face) => face !== 'eye') : [...dice];
+    if (side === 'shadow') state.hunt.box = pending.huntBoxBase + physicalEyes;
+
+    const payload = { ...(entry.payload as Record<string, unknown>) };
+    if (side === 'fp') {
+      payload.fp = [...dice];
+    } else {
+      payload.shadow = dice.filter((face) => face !== 'eye');
+      payload.eyes = physicalEyes;
+      payload.huntBox = state.hunt.box;
+    }
+    entry.payload = payload;
+    const sideLabel = side === 'fp' ? 'Free Peoples' : 'Shadow';
+    const verb = side === 'fp' ? 'roll' : 'rolls';
+    const faces = dice.map((face) => actionFaceNames[face]).join(', ');
+    entry.msg = `${sideLabel} ${verb} ${dice.length} ${dice.length === 1 ? 'die' : 'dice'}${faces ? ` [${faces}]` : ''}`;
+    pendingActionRolls.delete(promptId);
+    runAI();
+    stampNow();
+    persistNow();
+    notifyStateListeners();
+  });
 
   // Where the "what happened while you were away" summary begins — the first entry
   // the current viewer didn't cause — kept as the `seq` of the last entry BEFORE it.
@@ -165,11 +518,19 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
   return {
     mode: aiSide ? 'vs-ai' : 'hotseat',
     aiSide,
+    resyncOpeningHand: resyncOpeningHandForClient,
     gameKey: logKey,
+    subscribeMoves: (onChange) => {
+      stateListeners.add(onChange);
+      return () => stateListeners.delete(onChange);
+    },
     // Opening sets the marker to "nothing new"; later refreshes must NOT reset it
     // (in local play the opponent acts inside submit, so a poll mustn't wipe the
     // pending summary).
     fetch: async () => {
+      if (tabletopOverrideQueue.enabled && state.usedDice.fp.length === 0 && state.usedDice.shadow.length === 0) {
+        enqueuePhysicalRollPrompts(state.log.filter((entry) => entry.kind === 'roll' && entry.turn === state.turn));
+      }
       const before = tailSeq();
       runAI();
       const firstOpen = !opened;
@@ -181,6 +542,9 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       return snapshot();
     },
     submit: async (action: WotrAction) => {
+      if (pendingCombatReplay) {
+        throw new Error('Complete the physical Combat Dice prompt before submitting another action.');
+      }
       const before = tailSeq();
       const actor = wotrAdapter.currentActor(state) as Side | null;
       if (actor && (!aiSide || actor === human)) {
@@ -188,8 +552,8 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
         history.push({ state: clone(state), fp: fingerprint(state) });
         if (history.length > HISTORY_CAP) history.shift();
         const marks = resultMarks(state);
-        state = wotrAdapter.applyAction(state, action, actor);
-        if (aiSide && resultMarks(state) !== marks && wotrAdapter.currentActor(state) === aiSide) aiHeld = true;
+        const committed = applyLocalAction(action, actor);
+        if (committed && aiSide && resultMarks(state) !== marks && wotrAdapter.currentActor(state) === aiSide) aiHeld = true;
       }
       const afterHuman = tailSeq();
       runAI();                                            // then let the AI take its turn(s)
@@ -210,12 +574,14 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       return snapshot();
     },
     legalActions: async () => {
+      if (pendingCombatReplay) return [];
       const actor = wotrAdapter.currentActor(state) as Side | null;
       if (!actor || (aiSide && actor !== human)) return [];
       return wotrAdapter.legalActions(state, actor);
     },
     logTimes: async () => logTimes.map((t) => ({ seq: t.seq, at: new Date(t.at).toISOString() })),
     undoStatus: () => {
+      if (pendingCombatReplay) return { canUndo: false, foreknowledge: false };
       const prev = history[history.length - 1];
       if (!prev) return { canUndo: false, foreknowledge: false };
       const foreknowledge = prev.fp !== fingerprint(state);
@@ -225,6 +591,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       return { canUndo: true, foreknowledge };
     },
     undo: async () => {
+      if (pendingCombatReplay) return snapshot();
       const prev = history[history.length - 1];
       if (!prev) return snapshot();
       const foreknowledge = prev.fp !== fingerprint(state);

@@ -1,0 +1,552 @@
+{
+  "1": {
+    "name": "Celeborn's Galadhrim",
+    "engine_id": "fp-str-15",
+    "engine_kind": "event"
+  },
+  "2": {
+    "name": "Dain Ironfoot's Guard",
+    "engine_id": "fp-str-22",
+    "engine_kind": "event"
+  },
+  "3": {
+    "name": "King Brand's Men",
+    "engine_id": "fp-str-19",
+    "engine_kind": "event"
+  },
+  "4": {
+    "name": "Fear! Fire! Foes!",
+    "engine_id": "fp-str-07",
+    "engine_kind": "event"
+  },
+  "5": {
+    "name": "The Last Battle",
+    "engine_id": "fp-str-01",
+    "engine_kind": "event"
+  },
+  "6": {
+    "name": "A Power too Great",
+    "engine_id": "fp-str-02",
+    "engine_kind": "event"
+  },
+  "7": {
+    "name": "The Power of Tom Bombadil",
+    "engine_id": "fp-str-03",
+    "engine_kind": "event"
+  },
+  "8": {
+    "name": "The Spirit of Mordor",
+    "engine_id": "fp-str-05",
+    "engine_kind": "event"
+  },
+  "9": {
+    "name": "Faramir's Rangers",
+    "engine_id": "fp-str-06",
+    "engine_kind": "event"
+  },
+  "10": {
+    "name": "Wisdom of Elrond",
+    "engine_id": "fp-str-08",
+    "engine_kind": "event"
+  },
+  "11": {
+    "name": "The Red Arrow",
+    "engine_id": "fp-str-09",
+    "engine_kind": "event"
+  },
+  "12": {
+    "name": "Help Unlooked For",
+    "engine_id": "fp-str-10",
+    "engine_kind": "event"
+  },
+  "13": {
+    "name": "Paths of the Woses",
+    "engine_id": "fp-str-11",
+    "engine_kind": "event"
+  },
+  "14": {
+    "name": "Through a Day and a Night",
+    "engine_id": "fp-str-12",
+    "engine_kind": "event"
+  },
+  "15": {
+    "name": "Cirdan's Ships",
+    "engine_id": "fp-str-13",
+    "engine_kind": "event"
+  },
+  "16": {
+    "name": "Guards of the Citadel",
+    "engine_id": "fp-str-14",
+    "engine_kind": "event"
+  },
+  "17": {
+    "name": "Riders of Theoden",
+    "engine_id": "fp-str-16",
+    "engine_kind": "event"
+  },
+  "18": {
+    "name": "Grimbeorn the Old, Son of Beorn",
+    "engine_id": "fp-str-17",
+    "engine_kind": "event"
+  },
+  "19": {
+    "name": "Imrahil of Dol Amroth",
+    "engine_id": "fp-str-18",
+    "engine_kind": "event"
+  },
+  "20": {
+    "name": "Swords in Eriador",
+    "engine_id": "fp-str-20",
+    "engine_kind": "event"
+  },
+  "21": {
+    "name": "Kindred of Glorfindel",
+    "engine_id": "fp-str-21",
+    "engine_kind": "event"
+  },
+  "22": {
+    "name": "Eomer, Son of Eomund",
+    "engine_id": "fp-str-23",
+    "engine_kind": "event"
+  },
+  "23": {
+    "name": "Thranduil's Archers",
+    "engine_id": "fp-str-24",
+    "engine_kind": "event"
+  },
+  "24": {
+    "name": "Book of Mazarbul",
+    "engine_id": "fp-str-04",
+    "engine_kind": "event"
+  },
+  "25": {
+    "name": "Balrog of Moria",
+    "engine_id": "sh-char-17",
+    "engine_kind": "event"
+  },
+  "26": {
+    "name": "Morgul Wound",
+    "engine_id": "sh-char-12",
+    "engine_kind": "event"
+  },
+  "27": {
+    "name": "Cruel Weather",
+    "engine_id": "sh-char-10",
+    "engine_kind": "event"
+  },
+  "28": {
+    "name": "Shelob's Lair",
+    "engine_id": "sh-char-01",
+    "engine_kind": "event"
+  },
+  "29": {
+    "name": "Foul Thing from the Deep",
+    "engine_id": "sh-char-07",
+    "engine_kind": "event"
+  },
+  "30": {
+    "name": "Flocks of Crebain",
+    "engine_id": "sh-char-16",
+    "engine_kind": "event"
+  },
+  "31": {
+    "name": "The Ring is Mine!",
+    "engine_id": "sh-char-02",
+    "engine_kind": "event"
+  },
+  "32": {
+    "name": "Grond, Hammer of the Underworld",
+    "engine_id": "sh-char-20",
+    "engine_kind": "event"
+  },
+  "33": {
+    "name": "Worn with Sorrow and Toil",
+    "engine_id": "sh-char-15",
+    "engine_kind": "event"
+  },
+  "34": {
+    "name": "The Lidless Eye",
+    "engine_id": "sh-char-18",
+    "engine_kind": "event"
+  },
+  "35": {
+    "name": "Candles of Corpses",
+    "engine_id": "sh-char-08",
+    "engine_kind": "event"
+  },
+  "36": {
+    "name": "Wormtongue",
+    "engine_id": "sh-char-22",
+    "engine_kind": "event"
+  },
+  "37": {
+    "name": "The Palantir of Orthanc",
+    "engine_id": "sh-char-21",
+    "engine_kind": "event"
+  },
+  "38": {
+    "name": "Dreadful Spells",
+    "engine_id": "sh-char-19",
+    "engine_kind": "event"
+  },
+  "39": {
+    "name": "Orc Patrol",
+    "engine_id": "sh-char-05",
+    "engine_kind": "event"
+  },
+  "40": {
+    "name": "The Ringwraiths Are Abroad",
+    "engine_id": "sh-char-23",
+    "engine_kind": "event"
+  },
+  "41": {
+    "name": "Give it to Uss!",
+    "engine_id": "sh-char-04",
+    "engine_kind": "event"
+  },
+  "42": {
+    "name": "Nazgul Search",
+    "engine_id": "sh-char-09",
+    "engine_kind": "event"
+  },
+  "43": {
+    "name": "Isildur's Bane",
+    "engine_id": "sh-char-06",
+    "engine_kind": "event"
+  },
+  "44": {
+    "name": "The Black Captain Commands",
+    "engine_id": "sh-char-24",
+    "engine_kind": "event"
+  },
+  "45": {
+    "name": "Lure of the Ring",
+    "engine_id": "sh-char-13",
+    "engine_kind": "event"
+  },
+  "46": {
+    "name": "The Nazgul Strike!",
+    "engine_id": "sh-char-08b",
+    "engine_kind": "event"
+  },
+  "47": {
+    "name": "The Breaking of the Fellowship",
+    "engine_id": "sh-char-14",
+    "engine_kind": "event"
+  },
+  "48": {
+    "name": "On, On They Went",
+    "engine_id": "sh-char-03",
+    "engine_kind": "event"
+  },
+  "50": {
+    "name": "The Witch-king: The Black Captain",
+    "engine_id": "witch-king",
+    "engine_kind": "character:minions"
+  },
+  "52": {
+    "name": "The Mouth of Sauron: Lieutenant of Barad~Dur",
+    "engine_id": "mouth-of-sauron",
+    "engine_kind": "character:minions"
+  },
+  "55": {
+    "name": "Gandalf the White: Emissary from the West",
+    "engine_id": "gandalf-white",
+    "engine_kind": "character:upgrades"
+  },
+  "56": {
+    "name": "House of the Stewards",
+    "engine_id": "fp-char-23",
+    "engine_kind": "event"
+  },
+  "57": {
+    "name": "Gwaihir the Windlord",
+    "engine_id": "fp-char-15",
+    "engine_kind": "event"
+  },
+  "58": {
+    "name": "The Eagles are Coming!",
+    "engine_id": "fp-char-18",
+    "engine_kind": "event"
+  },
+  "59": {
+    "name": "The Ents Awake: Treebeard",
+    "engine_id": "fp-char-19",
+    "engine_kind": "event"
+  },
+  "60": {
+    "name": "The Ents Awake: Entmoot",
+    "engine_id": "fp-char-21",
+    "engine_kind": "event"
+  },
+  "61": {
+    "name": "The Ents Awake: Huorns",
+    "engine_id": "fp-char-20",
+    "engine_kind": "event"
+  },
+  "62": {
+    "name": "Dead Men of Dunharrow",
+    "engine_id": "fp-char-22",
+    "engine_kind": "event"
+  },
+  "63": {
+    "name": "I Will Go Alone",
+    "engine_id": "fp-char-11",
+    "engine_kind": "event"
+  },
+  "64": {
+    "name": "Elven Rope",
+    "engine_id": "fp-char-02",
+    "engine_kind": "event"
+  },
+  "65": {
+    "name": "The Grey Company",
+    "engine_id": "fp-char-24",
+    "engine_kind": "event"
+  },
+  "66": {
+    "name": "Phial of Galadriel",
+    "engine_id": "fp-char-03",
+    "engine_kind": "event"
+  },
+  "67": {
+    "name": "Mirror of Galadriel",
+    "engine_id": "fp-char-13",
+    "engine_kind": "event"
+  },
+  "68": {
+    "name": "Bilbo's Song",
+    "engine_id": "fp-char-12",
+    "engine_kind": "event"
+  },
+  "69": {
+    "name": "Horn of Gondor",
+    "engine_id": "fp-char-07",
+    "engine_kind": "event"
+  },
+  "70": {
+    "name": "Challenge of the King",
+    "engine_id": "fp-char-14",
+    "engine_kind": "event"
+  },
+  "71": {
+    "name": "We Prove the Swifter",
+    "engine_id": "fp-char-16",
+    "engine_kind": "event"
+  },
+  "72": {
+    "name": "There and Back Again",
+    "engine_id": "fp-char-17",
+    "engine_kind": "event"
+  },
+  "73": {
+    "name": "Elven Cloaks",
+    "engine_id": "fp-char-01",
+    "engine_kind": "event"
+  },
+  "74": {
+    "name": "Athelas",
+    "engine_id": "fp-char-09",
+    "engine_kind": "event"
+  },
+  "75": {
+    "name": "Smeagol Helps Nice Master",
+    "engine_id": "fp-char-04",
+    "engine_kind": "event"
+  },
+  "76": {
+    "name": "There is Another Way",
+    "engine_id": "fp-char-10",
+    "engine_kind": "event"
+  },
+  "77": {
+    "name": "Mithril Coat and Sting",
+    "engine_id": "fp-char-05",
+    "engine_kind": "event"
+  },
+  "78": {
+    "name": "Wizard's Staff",
+    "engine_id": "fp-char-08",
+    "engine_kind": "event"
+  },
+  "79": {
+    "name": "Axe and Bow",
+    "engine_id": "fp-char-06",
+    "engine_kind": "event"
+  },
+  "80": {
+    "name": "Gollum: Slave of the Ring",
+    "engine_id": "gollum",
+    "engine_kind": "character:gollum"
+  },
+  "122": {
+    "name": "Orcs Multiplying Again",
+    "engine_id": "sh-str-20",
+    "engine_kind": "event"
+  },
+  "123": {
+    "name": "Monsters Roused",
+    "engine_id": "sh-str-22",
+    "engine_kind": "event"
+  },
+  "124": {
+    "name": "Corsairs of Umbar",
+    "engine_id": "sh-str-10",
+    "engine_kind": "event"
+  },
+  "125": {
+    "name": "Rage of the Dunlendings",
+    "engine_id": "sh-str-11",
+    "engine_kind": "event"
+  },
+  "126": {
+    "name": "The Day Without Dawn",
+    "engine_id": "sh-str-04",
+    "engine_kind": "event"
+  },
+  "127": {
+    "name": "Threats and Promises",
+    "engine_id": "sh-str-05",
+    "engine_kind": "event"
+  },
+  "128": {
+    "name": "The Shadow Lengthens",
+    "engine_id": "sh-str-08",
+    "engine_kind": "event"
+  },
+  "129": {
+    "name": "Shadows on the Misty Mountains",
+    "engine_id": "sh-str-19",
+    "engine_kind": "event"
+  },
+  "130": {
+    "name": "Hill-Trolls",
+    "engine_id": "sh-str-15",
+    "engine_kind": "event"
+  },
+  "131": {
+    "name": "The Fighting Uruk-hai",
+    "engine_id": "sh-str-02",
+    "engine_kind": "event"
+  },
+  "132": {
+    "name": "Stormcrow",
+    "engine_id": "sh-str-06",
+    "engine_kind": "event"
+  },
+  "133": {
+    "name": "Many Kings to the Service of Mordor",
+    "engine_id": "sh-str-17",
+    "engine_kind": "event"
+  },
+  "134": {
+    "name": "The King is Revealed",
+    "engine_id": "sh-str-18",
+    "engine_kind": "event"
+  },
+  "135": {
+    "name": "A New Power is Rising",
+    "engine_id": "sh-str-16",
+    "engine_kind": "event"
+  },
+  "136": {
+    "name": "Return of the Witch-king",
+    "engine_id": "sh-str-12",
+    "engine_kind": "event"
+  },
+  "137": {
+    "name": "The Shadow is Moving",
+    "engine_id": "sh-str-09",
+    "engine_kind": "event"
+  },
+  "138": {
+    "name": "Musterings of Long-planned War",
+    "engine_id": "sh-str-23",
+    "engine_kind": "event"
+  },
+  "139": {
+    "name": "Denethor's Folly",
+    "engine_id": "sh-str-03",
+    "engine_kind": "event"
+  },
+  "140": {
+    "name": "Return to Valinor",
+    "engine_id": "sh-str-01",
+    "engine_kind": "event"
+  },
+  "141": {
+    "name": "Half-orcs and Goblin-men",
+    "engine_id": "sh-str-13",
+    "engine_kind": "event"
+  },
+  "142": {
+    "name": "Hordes From the East",
+    "engine_id": "sh-str-21",
+    "engine_kind": "event"
+  },
+  "143": {
+    "name": "Pits of Mordor",
+    "engine_id": "sh-str-24",
+    "engine_kind": "event"
+  },
+  "144": {
+    "name": "Olog-hai",
+    "engine_id": "sh-str-14",
+    "engine_kind": "event"
+  },
+  "145": {
+    "name": "Shadows Gather",
+    "engine_id": "sh-str-07",
+    "engine_kind": "event"
+  },
+  "150": {
+    "name": "Aragorn: Heir to Isildur",
+    "engine_id": "aragorn",
+    "engine_kind": "character:upgrades"
+  },
+  "151": {
+    "name": "Gandalf the Grey: The Grey Wanderer",
+    "engine_id": "gandalf-grey",
+    "engine_kind": "character:companions"
+  },
+  "159": {
+    "name": "Strider: Ranger of the North",
+    "engine_id": "strider",
+    "engine_kind": "character:companions"
+  },
+  "160": {
+    "name": "Legolas: Son of Thranduil",
+    "engine_id": "legolas",
+    "engine_kind": "character:companions"
+  },
+  "161": {
+    "name": "Gimli: Son of Gloin",
+    "engine_id": "gimli",
+    "engine_kind": "character:companions"
+  },
+  "162": {
+    "name": "Boromir: Son of Denethor",
+    "engine_id": "boromir",
+    "engine_kind": "character:companions"
+  },
+  "163": {
+    "name": "Peregrin Took: Hobbit Companion",
+    "engine_id": "peregrin",
+    "engine_kind": "character:companions"
+  },
+  "164": {
+    "name": "Meriadoc Brandybuck: Hobbit Companion",
+    "engine_id": "meriadoc",
+    "engine_kind": "character:companions"
+  },
+  "165": {
+    "name": "The Ring-bearers (Frodo & Samwise)",
+    "engine_id": "ring-bearers",
+    "engine_kind": "fellowship"
+  },
+  "212": {
+    "name": "Saruman: Corrupted Wizard",
+    "engine_id": "saruman",
+    "engine_kind": "character:minions"
+  }
+}

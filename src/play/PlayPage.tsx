@@ -41,6 +41,7 @@ import { dieOptions, describeAction, isCardRecruitTarget, isCardArmyMoveTarget, 
 import { moveBlockReason, musterBlockReason, cardRouteNextSteps, regionHops, companionLandingActivates, unitCount, STACKING_LIMIT } from '../engine/armies';
 import { basicMoveHintsApply } from './blockHints';
 import { panelShowsAction, isSpatial, isCardCompanionMove } from './panelFilter';
+import { TabletopPanel } from '../tabletop/TabletopPanel';
 import { movableCharsAt, characterDestinations, characterMoveBlockReason, companionGroupLeader, companionGroupDestinations, companionGroupBlockReason, CARD_COMPANION_MOVE_OPTS } from '../engine/charMove';
 import { CompanionPicker } from './CompanionPicker';
 import { separationActivates, separationBlockReason, revealMoveBlockReason } from '../engine/fellowship';
@@ -105,6 +106,10 @@ function ResolvingCard({ view, onHoverCard }: { view: GameState; onHoverCard: (i
 export function PlayPage({ client, onExit }: { client: GameClientApi; onExit?: () => void }) {
   // Realtime move push when available (online); polling fallback otherwise.
   const g = useGame<GameState, WotrAction>(client as any, { subscribe: client.subscribeMoves });
+  const resyncOpeningHandAction = client.resyncOpeningHand;
+  const resyncOpeningHand = resyncOpeningHandAction
+    ? async (turn?: number, promptId?: string) => { const result = resyncOpeningHandAction(turn, promptId); await g.refresh(); return result; }
+    : undefined;
   // Die-first turn flow (Ira #8): pick one of your dice → only that die's actions show
   // (in the panel AND on the board). null = no filter (every legal action visible).
   const [die, setDie] = useState<DieFace | null>(null); // the die face the player selected in the tray
@@ -1760,6 +1765,7 @@ export function PlayPage({ client, onExit }: { client: GameClientApi; onExit?: (
           </div>
         </div>
       )}
+      <TabletopPanel aiSide={client.aiSide ?? null} onResyncOpeningHand={resyncOpeningHand} />
     </div>
   );
 }

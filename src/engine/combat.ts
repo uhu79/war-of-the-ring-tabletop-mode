@@ -15,6 +15,7 @@ import { shadowBarredFromRegion, shadowBarringCard, fpCombatCardsBarredAt, wormt
 import { combatModsFor, variableCostFor, hasCombatEffect, EMPTY_MODS, COMPANION_SET, type CombatMods, type VariableCost } from './combatCards';
 import { log, sideDoes, andList } from './log';
 import { getHandler } from './handlers/registry';
+import { takeCombatRoll } from '../tabletop/overrides';
 
 // Safety backstop only — a real field battle terminates when the attacker ceases
 // or one side is wiped (always, since every round removes units). Set well above
@@ -173,10 +174,11 @@ function rollHits(state: GameState, ownRegion: RegionId, enemyRegion: RegionId, 
   // roll bonus never rescues a 1.
   const onesBackfire = !!enemyMods.enemyOnesBackfire;
   let backfire = 0;
+  const override = takeCombatRoll(side, count);
   let hits = withRng(state, (rng) => {
     let h = 0, failed = 0;
     for (let i = 0; i < count; i++) {
-      const d = rng.rollDie(6); roll?.dice.push(d);
+      const d = override?.dice[i] ?? rng.rollDie(6); roll?.dice.push(d);
       if (d === 6 || (d !== 1 && d >= target)) h++;
       else if (d === 1 && onesBackfire) backfire++; // a miss that cannot be re-rolled
       else failed++;
@@ -193,7 +195,7 @@ function rollHits(state: GameState, ownRegion: RegionId, enemyRegion: RegionId, 
     h += early; failed -= early;
     const rerollDice = allowReroll ? Math.min(lead, failed) : 0;
     let rh = 0;
-    for (let i = 0; i < rerollDice; i++) { const d = rng.rollDie(6); roll?.rerolls.push(d); if (d === 6 || (d !== 1 && d >= rerollTarget)) { h++; rh++; failed--; } }
+    for (let i = 0; i < rerollDice; i++) { const d = override?.rerolls[i] ?? rng.rollDie(6); roll?.rerolls.push(d); if (d === 6 || (d !== 1 && d >= rerollTarget)) { h++; rh++; failed--; } }
     if (roll) roll.rerollHits = rh;
     return h;
   });

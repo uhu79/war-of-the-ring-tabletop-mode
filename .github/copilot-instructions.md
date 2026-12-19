@@ -1,0 +1,1 @@
+Read and follow src/tabletop/INSTRUCTIONS.md before editing code.

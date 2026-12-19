@@ -15,6 +15,7 @@ import { REGIONS, levelOf, characterSide, sideOfNation, EVENT_BY_ID, characterDe
 import { moveFellowship, hideFellowship, findCharacterRegion, beginSeparation, placeSeparatedGroup, separationRange, separationDestinations, removeCompanionOnMordorTrack } from '../fellowship';
 import { moveCharacter, moveCompanionGroup, characterDestinations, companionGroupDestinations, companionGroupBlockReason, CARD_COMPANION_MOVE_OPTS, type RangeOpts } from '../charMove';
 import { log, logCardDraw, notify, sideDoes, sideName, sufferCorruption, shedCorruption, andList } from '../log';
+import { peekCardDraw, takeCardDraw } from '../../tabletop/overrides';
 
 const FACE_LABEL: Record<string, string> = { character: 'a Character', army: 'an Army', muster: 'a Muster', armyMuster: 'an Army/Muster', event: 'an Event', will: 'a Will of the West' };
 const COMPANION_SET = new Set(['gandalf-grey', 'strider', 'boromir', 'legolas', 'gimli', 'meriadoc', 'peregrin', 'aragorn', 'gandalf-white']);
@@ -73,7 +74,10 @@ const allAtWar = (state: GameState, nations: Nation[]): boolean => nations.every
 const isFpNation = (n: string): boolean => (FP_NATIONS as string[]).includes(n);
 /** Draw one card from a deck into `side`'s hand (hand max 6). */
 function drawCard(state: GameState, side: Side, deck: 'character' | 'strategy'): void {
-  const p = state.cards[side]; const top = p.draw[deck].shift();
+  const p = state.cards[side];
+  const forced = peekCardDraw(side, deck);
+  const index = forced ? p.draw[deck].indexOf(forced) : -1;
+  const top = index >= 0 ? (takeCardDraw(side, deck), p.draw[deck].splice(index, 1)[0]) : p.draw[deck].shift();
   if (top) p.hand.push(top);
   // No reason on the line: the card that ordered the draw is named on the line above.
   // The placeholder used to print verbatim — "Free Peoples draw a Strategy Event card

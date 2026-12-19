@@ -44,6 +44,7 @@ export interface GameClientApi {
   fetch(): Promise<ViewResult>;
   submit(action: WotrAction): Promise<ViewResult>;
   legalActions(): Promise<WotrAction[]>;
+  resyncOpeningHand?(turn?: number, promptId?: string): { synced: number; missing: number };
   report(body: { message: string; category?: string; severity?: 'bug' | 'rules-question' | 'feedback'; clientBuild?: string }): Promise<{ reportId: string }>;
   /** Move-receipt times for the game log, ascending by seq. The engine is
    *  clock-free, so time lives at the transport layer (feature F). Optional —
