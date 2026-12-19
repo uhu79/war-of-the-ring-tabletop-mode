@@ -24,11 +24,13 @@ import {
   setTabletopBridgeAiSide,
   setTabletopModeEnabled,
   subscribeTabletopBridge,
+  dismissScanWarning,
 } from './bridgeClient';
 import {
   applyPhysicalActionRoll,
   cancelPendingDrawSwaps,
   consumeAiHandSlot,
+  enqueueAiPlayedSlot,
   getAiHandSlotCount,
   getPhysicalDiceConfig,
   queueActionRoll,
@@ -666,7 +668,35 @@ export function TabletopKioskOverlay({
                 )}
               </div>
               {snapshot.scanWarning && (
-                <div role="alert" style={{ marginTop: 10, color: '#ff9b9b', fontSize: 13 }}>{snapshot.scanWarning}</div>
+                <div role="alert" style={{
+                  marginTop: 10,
+                  padding: '10px 12px',
+                  background: '#3d1917',
+                  border: '1px solid #d96b62',
+                  borderRadius: 6,
+                  color: '#ffd4d0',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}>
+                  <span>{snapshot.scanWarning}</span>
+                  <button
+                    onClick={dismissScanWarning}
+                    style={{
+                      background: '#7a2b25',
+                      color: '#fff',
+                      border: '1px solid #d96b62',
+                      borderRadius: 4,
+                      padding: '4px 12px',
+                      cursor: 'pointer',
+                      fontWeight: 600,
+                      flexShrink: 0,
+                    }}
+                  >
+                    OK
+                  </button>
+                </div>
               )}
               <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
                 <button
@@ -1049,6 +1079,23 @@ export function TabletopKioskOverlay({
                     style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, opacity: aiSide && !wizardRunning ? 1 : 0.55 }}
                   >
                     Scan AI Draw
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!aiSide}
+                    onClick={() => {
+                      if (!aiSide) return;
+                      const firstCardId = Object.keys(EVENT_BY_ID).find((id) => EVENT_BY_ID[id]?.side === 'Shadow') ?? '';
+                      const ok = enqueueAiPlayedSlot(aiSide, firstCardId);
+                      console.log('[Test AI Removal]', { ok, firstCardId, enabled: snapshot.enabled, card: EVENT_BY_ID[firstCardId] });
+                      if (ok) {
+                        refreshTabletopBridgeSnapshot();
+                        setSettingsOpen(false);
+                      }
+                    }}
+                    style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, opacity: aiSide ? 1 : 0.55 }}
+                  >
+                    Test AI Removal
                   </button>
                 </div>
 

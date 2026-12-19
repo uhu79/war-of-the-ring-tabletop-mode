@@ -65,14 +65,16 @@ function publish(): void {
 
 function setScanWarning(warning: string | null): void {
   scanWarning = warning;
-  if (warningTimer !== null) clearTimeout(warningTimer);
-  warningTimer = warning
-    ? setTimeout(() => {
-      scanWarning = null;
-      warningTimer = null;
-      publish();
-    }, WARNING_DURATION_MS)
-    : null;
+  if (warningTimer !== null) {
+    clearTimeout(warningTimer);
+    warningTimer = null;
+  }
+}
+
+export function dismissScanWarning(): void {
+  if (scanWarning === null) return;
+  setScanWarning(null);
+  publish();
 }
 
 async function pushActivePrompt(): Promise<void> {

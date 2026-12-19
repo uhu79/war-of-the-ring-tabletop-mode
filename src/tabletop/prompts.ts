@@ -48,6 +48,7 @@ const promptQueue: TabletopPrompt[] = [];
 const seenPromptIds = new Set<string>();
 const listeners = new Set<() => void>();
 let clearHandler: (() => void) | null = null;
+let aiPlayedSlotSeq = 0;
 
 function publish(): void {
   for (const listener of listeners) listener();
@@ -121,6 +122,7 @@ export function clearPrompts(): void {
   seenPromptIds.clear();
   clearHandler?.();
   publish();
+  let aiPlayedSlotSeq = 0;
 }
 
 export function buildOpeningHandPrompts(aiSide: Side): TabletopPrompt[] {
@@ -164,7 +166,7 @@ export function buildAiPlayedSlotPrompt(
   deck: Deck,
 ): TabletopPrompt {
   return {
-    id: `ai-played-slot-${slotIndex}-${cardId}`,
+    id: `ai-played-slot-${++aiPlayedSlotSeq}-${slotIndex}-${cardId}`,
     kind: 'ai_played_slot',
     side,
     slotIndex,
