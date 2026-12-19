@@ -1,0 +1,1796 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { WotrAction } from '../adapter/wotrAction';
+import { EVENT_BY_ID } from '../engine/data';
+import type { DieFace, GameState, Side } from '../engine/types';
+import { DieTag } from '../play/ActionPanel';
+import {
+  combatTitle,
+  describeAction,
+  dieOptions,
+  eventChoiceInModal,
+  isCardArmyMoveTarget,
+  isCardRecruitTarget,
+  isCardRegionPick,
+  isSecondMusterTarget,
+  trivialDie,
+} from '../play/actionText';
+import { charName } from '../play/charInfo';
+import { FACE } from '../play/DiceTray';
+import { aFace, cardName, faceName, inNationOrder, phaseLabel, regionName } from '../play/names';
+import { isCardCompanionMove, isSpatial } from '../play/panelFilter';
+import {
+  getTabletopBridgeSnapshot,
+  refreshTabletopBridgeSnapshot,
+  setTabletopBridgeAiSide,
+  setTabletopModeEnabled,
+  subscribeTabletopBridge,
+} from './bridgeClient';
+import {
+  applyPhysicalActionRoll,
+  cancelPendingDrawSwaps,
+  consumeAiHandSlot,
+  getAiHandSlotCount,
+  getPhysicalDiceConfig,
+  queueActionRoll,
+  queueCombatRoll,
+  queueHuntRoll,
+  queueHuntTile,
+  setPhysicalDiceConfig as savePhysicalDiceConfig,
+  type OpeningHandResyncResult,
+} from './overrides';
+import {
+  advancePrompt,
+  buildOpeningHandPrompts,
+  clearPrompts,
+  enqueuePrompt,
+  getActivePrompt,
+  getPromptQueueCount,
+  replaceActivePrompt,
+  setPromptQueue,
+  subscribePrompts,
+} from './prompts';
+
+const ACTION_FACES: DieFace[] = ['character', 'army', 'muster', 'event', 'armyMuster', 'will', 'eye'];
+
+const DIE_BEARING = new Set<WotrAction['kind']>([
+  'moveFellowship', 'hideFellowship', 'separateCompanion', 'companionMuster', 'sarumanMuster',
+  'drawEvent', 'playEvent', 'diplomaticAction', 'recruitUnit', 'bringMinion',
+  'moveArmy', 'attack', 'moveCharacter',
+]);
+
+const SIMPLE_PENDING_KINDS = new Set([
+  'combatCard', 'combatCardCost', 'combatCasualties', 'valinorCasualties', 'eventCasualties',
+  'combatContinue', 'combatRetreat', 'siegeWithdraw', 'siegeExtend', 'combatKill',
+  'heroicDeath', 'wordsOfPower', 'whiteRider', 'balrog', 'crebain', 'nazgulStrike',
+  'huntDamage', 'huntPreventDraw', 'huntRedraw', 'discardCard', 'guideChoice',
+  'bonusDraw', 'guideDraw', 'sorcererDraw', 'lureChoice', 'stormcrowLoss',
+  'breakingSep', 'removeExcess', 'wornDiscard',
+]);
+
+const SPATIAL_PENDING_KINDS = new Set([
+  'revealMove', 'separateMove', 'retreatTo', 'preCombatRetreat', 'eaglesRefuge', 'cardRetreat', 'placeGandalf',
+]);
+
+function parseList(value: string): string[] {
+  const values = value.split(',').map((part) => part.trim()).filter(Boolean);
+  if (values.length === 0) throw new Error('Enter at least one value.');
+  return values;
+}
+
+function parseActionFaces(value: string): DieFace[] {
+  return parseList(value).map((token) => {
+    const face = ACTION_FACES.find((candidate) => candidate === token);
+    if (!face) throw new Error(`Unknown action die face: ${token}`);
+    return face;
+  });
+}
+
+function parseD6(value: string): number[] {
+  const dice = parseList(value).map(Number);
+  if (!dice.every((die) => Number.isInteger(die) && die >= 1 && die <= 6)) {
+    throw new Error('Dice must be comma-separated values from 1 to 6.');
+  }
+  return dice;
+}
+
+function parseCount(value: string, label: string): number {
+  const count = Number(value);
+  if (!Number.isInteger(count) || count < 0) throw new Error(`${label} must be a non-negative integer.`);
+  return count;
+}
+
+function parseTileRef(value: string): { std: number } | { spec: string } {
+  const match = /^(std|spec):(.+)$/.exec(value.trim());
+  if (!match) throw new Error('Use std:<index> or spec:<card-id> for a Hunt tile.');
+  if (match[1] === 'std') {
+    const index = Number(match[2]);
+    if (!Number.isInteger(index) || index < 0) throw new Error('Standard tile index must be a non-negative integer.');
+    return { std: index };
+  }
+  return { spec: match[2]! };
+}
+
+function setSelectSide(value: string, update: (side: Side) => void): void {
+  if (value === 'fp' || value === 'shadow') update(value);
+}
+
+function isSpatialAction(a: WotrAction): boolean {
+  if (isSpatial(a)) return true;
+  switch (a.kind) {
+    case 'declareFellowship':
+    case 'recruitUnit':
+    case 'moveCharacter':
+    case 'separateCompanion':
+    case 'separateMove':
+    case 'retreatTo':
+    case 'preCombatRetreat':
+    case 'eaglesRefuge':
+    case 'cardRetreat':
+    case 'revealMove':
+    case 'placeGandalf':
+    case 'bringMinion':
+      return true;
+    case 'recruitSecond':
+      return isSecondMusterTarget(a);
+    case 'armyMove2':
+      return !a.done && !!a.from;
+    case 'eventTarget':
+      if (a.done) return false;
+      return isCardRecruitTarget(a)
+        || isCardArmyMoveTarget(a)
+        || isCardRegionPick(a)
+        || (!!a.region && !!a.companion)
+        || (!!a.from && !!a.companion && !a.region)
+        || (a.mode === 'attack' && !!a.from && a.from === a.to)
+        || isCardCompanionMove(a);
+    default:
+      return false;
+  }
+}
+
+function spatialActionSummary(actions: WotrAction[]): string[] {
+  const labels = new Set<string>();
+  for (const a of actions) {
+    if (!isSpatialAction(a)) continue;
+    switch (a.kind) {
+      case 'declareFellowship': labels.add('Declare Fellowship'); break;
+      case 'moveArmy': case 'armyMove2': labels.add('Move Army'); break;
+      case 'attack': labels.add('Attack / Assault'); break;
+      case 'recruitUnit': case 'recruitSecond': labels.add('Recruit Units'); break;
+      case 'bringMinion': labels.add('Bring Minion into play'); break;
+      case 'moveCharacter': labels.add('Move Characters / Nazgûl'); break;
+      case 'separateCompanion': case 'separateMove': labels.add('Separate Companions'); break;
+      case 'retreatTo': case 'preCombatRetreat': case 'cardRetreat': labels.add('Choose Retreat Region'); break;
+      case 'eaglesRefuge': labels.add('Choose Nazgûl Refuge'); break;
+      case 'revealMove': labels.add('Place Revealed Fellowship'); break;
+      case 'placeGandalf': labels.add('Place Gandalf the White'); break;
+      case 'eventTarget': labels.add('Card Target on Map'); break;
+    }
+  }
+  return [...labels];
+}
+
+function dieAllowsAction(a: WotrAction, view: GameState, you: Side, die: DieFace): boolean {
+  const opts = dieOptions(a, view, you);
+  return opts.length === 0 || opts.includes(die);
+}
+
+const CHOICE_HEADING: Record<string, string> = {
+  combatCard: 'Play a Combat Card?',
+  combatCardCost: 'Choose Combat Card Cost',
+  combatCasualties: 'Choose Your Casualties',
+  valinorCasualties: 'Return to Valinor — Absorb Losses',
+  eventCasualties: 'Absorb Army Losses',
+  combatContinue: 'Continue the Attack?',
+  combatRetreat: 'Retreat or Stand?',
+  siegeWithdraw: 'Withdraw into the Siege?',
+  siegeExtend: 'Press the Assault?',
+  combatKill: 'Choose Figure to Eliminate',
+  heroicDeath: 'Heroic Death',
+  wordsOfPower: 'Words of Power — Cancel Companion',
+  whiteRider: 'The White Rider',
+  balrog: 'Balrog of Moria',
+  crebain: 'Flocks of Crebain',
+  nazgulStrike: 'The Nazgûl Strike!',
+  huntDamage: 'The Hunt Strikes!',
+  huntPreventDraw: 'Prevent Hunt Tile Draw?',
+  huntRedraw: 'Redraw the Hunt Tile?',
+  discardCard: 'Over Hand Limit — Discard a Card',
+  guideChoice: 'Choose the Fellowship Guide',
+  bonusDraw: 'Palantír of Orthanc — Draw a Card?',
+  guideDraw: 'Gandalf the Grey — Draw a Card?',
+  sorcererDraw: 'Witch-king Sorcery — Draw a Card?',
+  lureChoice: 'Lure of the Ring',
+  stormcrowLoss: 'Stormcrow — Choose Unit to Eliminate',
+  breakingSep: 'Breaking of the Fellowship — Separate Companion',
+  removeExcess: 'Over Stacking Limit — Remove Excess Unit',
+  wornDiscard: 'Worn with Sorrow and Toil',
+  advanceChoice: 'Advance into the Region?',
+  relieveAdvance: 'Advance into the Freed Region?',
+  besiegerAdvance: 'Advance and Lay Siege?',
+  advanceHoldBack: 'Keep Figures Back?',
+  charMove2: 'Character Move in Progress',
+  armyMove2: 'Second Army Move Available',
+  recruitSecond: 'Second Muster Figure Available',
+  freeCharEvent: 'The Ents Awake — Free Character Event Card?',
+};
+
+export interface TabletopKioskOverlayProps {
+  aiSide?: Side | null;
+  onResyncOpeningHand?: (turn?: number, promptId?: string) => Promise<OpeningHandResyncResult>;
+  view: GameState | null;
+  you: Side | null;
+  yourTurn: boolean;
+  gameOver: boolean;
+  legalActions: WotrAction[];
+  busy?: boolean;
+  errorMsg?: string | null;
+  onAction: (action: WotrAction) => void;
+}
+
+export function TabletopKioskOverlay({
+  aiSide = null,
+  onResyncOpeningHand,
+  view,
+  you,
+  yourTurn,
+  gameOver,
+  legalActions,
+  busy = false,
+  errorMsg = null,
+  onAction,
+}: TabletopKioskOverlayProps) {
+  const snapshot = useSyncExternalStore(subscribeTabletopBridge, getTabletopBridgeSnapshot);
+  const activePrompt = useSyncExternalStore(subscribePrompts, getActivePrompt);
+  const promptQueueCount = useSyncExternalStore(subscribePrompts, getPromptQueueCount);
+
+  const [mapOpen, setMapOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [error, setError] = useState('');
+  const [openingStatus, setOpeningStatus] = useState('');
+  const [openingHandSynced, setOpeningHandSynced] = useState(false);
+  const [previewRetryCount, setPreviewRetryCount] = useState(0);
+  const [previewReconnecting, setPreviewReconnecting] = useState(false);
+  const [wizardRunning, setWizardRunning] = useState(false);
+  const [recoverWizardTurn, setRecoverWizardTurn] = useState<number | null>(null);
+  const [midDrawPrompt, setMidDrawPrompt] = useState<{ id: string; isAi: boolean } | null>(null);
+  const [physicalDiceConfig, setDiceConfigState] = useState(getPhysicalDiceConfig);
+  const [actionRollEntry, setActionRollEntry] = useState<DieFace[]>([]);
+  const [combatRollEntry, setCombatRollEntry] = useState('');
+  const [scanDeck, setScanDeck] = useState<'character' | 'strategy'>('character');
+  const [actionSide, setActionSide] = useState<Side>('fp');
+  const [actionDice, setActionDice] = useState('character, armyMuster');
+  const [huntLevel, setHuntLevel] = useState('1');
+  const [huntRerolls, setHuntRerolls] = useState('0');
+  const [huntDice, setHuntDice] = useState('6');
+  const [huntRerollDice, setHuntRerollDice] = useState('');
+  const [huntTile, setHuntTile] = useState('std:0');
+  const [combatSide, setCombatSide] = useState<Side>('fp');
+  const [combatDice, setCombatDice] = useState('6');
+  const [combatRerollDice, setCombatRerollDice] = useState('');
+
+  // Mode B transient states
+  const [selectedDie, setSelectedDie] = useState<DieFace | null>(null);
+  const [pendingDiePick, setPendingDiePick] = useState<WotrAction | null>(null);
+  const [mordorHeld, setMordorHeld] = useState<WotrAction | null>(null);
+  const [skipPicking, setSkipPicking] = useState(false);
+  const [ringFrom, setRingFrom] = useState<DieFace | null>(null);
+  const [eventsExpanded, setEventsExpanded] = useState(false);
+
+  const me: Side = you ?? 'fp';
+  const recoverTurnMatch = activePrompt?.kind === 'scan_card'
+    ? /^recover-draw-(\d+)-/.exec(activePrompt.id)
+    : null;
+  const activeRecoverTurn = recoverTurnMatch ? Number(recoverTurnMatch[1]) : null;
+  const activeMidDrawPromptId = activePrompt?.kind === 'scan_card' && activePrompt.id.startsWith('mid-turn-draw-')
+    ? activePrompt.id
+    : null;
+
+  useEffect(() => {
+    if (activePrompt?.kind === 'roll_action_dice') setActionRollEntry([]);
+    if (activePrompt?.kind === 'roll_combat_dice') setCombatRollEntry('');
+    setError('');
+  }, [activePrompt?.id, activePrompt?.kind]);
+
+  useEffect(() => {
+    setPreviewRetryCount(0);
+    setPreviewReconnecting(false);
+  }, [activePrompt?.id]);
+
+  useEffect(() => {
+    if (!previewReconnecting || activePrompt?.kind !== 'scan_card') return;
+    const retryTimer = window.setTimeout(() => {
+      setPreviewRetryCount((count) => count + 1);
+    }, 1000);
+    return () => window.clearTimeout(retryTimer);
+  }, [activePrompt?.id, activePrompt?.kind, previewReconnecting, previewRetryCount]);
+
+  useEffect(() => {
+    setTabletopBridgeAiSide(aiSide);
+  }, [aiSide]);
+
+  useEffect(() => () => setTabletopModeEnabled(false), []);
+
+  useEffect(() => {
+    if (activeMidDrawPromptId === null || activePrompt?.kind !== 'scan_card') return;
+    setMidDrawPrompt({ id: activeMidDrawPromptId, isAi: activePrompt.side === aiSide });
+  }, [activeMidDrawPromptId, activePrompt, aiSide]);
+
+  useEffect(() => {
+    if (activeRecoverTurn === null) return;
+    setRecoverWizardTurn(activeRecoverTurn);
+    setWizardRunning(true);
+    setOpeningStatus('');
+  }, [activeRecoverTurn]);
+
+  useEffect(() => {
+    const completedMidDraw = midDrawPrompt !== null && activeMidDrawPromptId !== midDrawPrompt.id
+      ? midDrawPrompt
+      : null;
+    if (completedMidDraw !== null) {
+      setMidDrawPrompt(activeMidDrawPromptId !== null && activePrompt?.kind === 'scan_card'
+        ? { id: activeMidDrawPromptId, isAi: activePrompt.side === aiSide }
+        : null);
+      if (!snapshot.enabled || !onResyncOpeningHand) return;
+      void onResyncOpeningHand(undefined, completedMidDraw.id).then((result) => {
+        refreshTabletopBridgeSnapshot();
+        setOpeningStatus(result.missing === 0
+          ? (completedMidDraw.isAi ? 'AI draw synced' : 'Draw synced')
+          : (completedMidDraw.isAi ? 'AI draw sync failed' : 'Draw sync failed'));
+      }).catch(() => {
+        setOpeningStatus(completedMidDraw.isAi ? 'AI draw sync failed' : 'Draw sync failed');
+      });
+      return;
+    }
+    const completedRecoverTurn = recoverWizardTurn !== null && activeRecoverTurn !== recoverWizardTurn
+      ? recoverWizardTurn
+      : null;
+    if (completedRecoverTurn === null && (!wizardRunning || activePrompt !== null)) return;
+    setWizardRunning(false);
+    setRecoverWizardTurn(null);
+    if (!snapshot.enabled || !onResyncOpeningHand) return;
+    void onResyncOpeningHand(completedRecoverTurn ?? undefined).then((result) => {
+      refreshTabletopBridgeSnapshot();
+      if (completedRecoverTurn !== null) {
+        setOpeningStatus(result.missing === 0
+          ? `Turn ${completedRecoverTurn} draws synced`
+          : `Turn ${completedRecoverTurn}: ${result.missing} draw${result.missing === 1 ? '' : 's'} still missing`);
+        return;
+      }
+      const synced = result.missing === 0;
+      setOpeningHandSynced(synced);
+      setOpeningStatus(synced
+        ? 'Opening hand synced'
+        : `${result.missing} opening card${result.missing === 1 ? '' : 's'} still missing`);
+    }).catch(() => {
+      setOpeningStatus(completedRecoverTurn === null
+        ? 'Opening hand sync failed'
+        : `Turn ${completedRecoverTurn} draw sync failed`);
+    });
+  }, [activePrompt, activeMidDrawPromptId, activeRecoverTurn, midDrawPrompt, onResyncOpeningHand, recoverWizardTurn, snapshot.enabled, wizardRunning]);
+
+  // Reset Mode B transient states when turn/phase/choice changes
+  const prevStateSig = useRef<string>('');
+  const pendingKind = view?.pendingChoice?.kind ?? '';
+  const stateSig = `${yourTurn}:${view?.phase ?? ''}:${pendingKind}:${view?.pendingCombat?.round ?? ''}`;
+  useEffect(() => {
+    setPendingDiePick(null);
+    setMordorHeld(null);
+    setSkipPicking(false);
+    setRingFrom(null);
+    if (!yourTurn) {
+      setMapOpen(false);
+      setSelectedDie(null);
+    } else if (prevStateSig.current !== stateSig) {
+      if (pendingKind && SIMPLE_PENDING_KINDS.has(pendingKind)) {
+        setMapOpen(false);
+      } else if (
+        (view?.phase === 'fellowship' || view?.phase === 'huntAllocation')
+        && (!pendingKind || !SPATIAL_PENDING_KINDS.has(pendingKind))
+      ) {
+        setMapOpen(false);
+      }
+    }
+    prevStateSig.current = stateSig;
+  }, [stateSig, yourTurn, pendingKind, view?.phase]);
+
+  // Drop stale die selection if no longer in pool
+  const activeDie = selectedDie && view && (view.dice[me] ?? []).includes(selectedDie) ? selectedDie : null;
+
+  const queue = (enqueue: () => void) => {
+    try {
+      enqueue();
+      setError('');
+      refreshTabletopBridgeSnapshot();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to queue tabletop override.');
+    }
+  };
+
+  const updatePhysicalDiceConfig = (kind: 'actionDice' | 'combatDice', player: 'human' | 'ai', enabled: boolean) => {
+    const next = {
+      ...physicalDiceConfig,
+      [kind]: { ...physicalDiceConfig[kind], [player]: enabled },
+    };
+    savePhysicalDiceConfig(next);
+    setDiceConfigState(next);
+  };
+
+  const submitModeBAction = (action: WotrAction) => {
+    if (busy) return;
+    if (action.kind === 'advanceHoldBack' && !action.back) {
+      setMapOpen(true);
+      onAction(action);
+      return;
+    }
+    if ((action.kind === 'advanceChoice' || action.kind === 'relieveAdvance' || action.kind === 'besiegerAdvance') && action.advance && !action.move) {
+      setMapOpen(true);
+      onAction(action);
+      return;
+    }
+
+    const dieFree = (action.kind === 'playEvent' && view?.pendingChoice?.kind === 'freeCharEvent')
+      || (action.kind === 'moveCharacter' && view?.pendingChoice?.kind === 'charMove2');
+    if (!dieFree && DIE_BEARING.has(action.kind) && !(action as { die?: DieFace }).die && view && you) {
+      if (activeDie) {
+        onAction({ ...action, die: activeDie } as WotrAction);
+        setSelectedDie(null);
+        return;
+      }
+      const opts = dieOptions(action, view, you);
+      const easy = trivialDie(opts, action.kind);
+      if (easy) {
+        onAction({ ...action, die: easy } as WotrAction);
+        return;
+      }
+      if (opts.length > 1) {
+        setPendingDiePick(action);
+        return;
+      }
+    }
+    onAction(action);
+    setSelectedDie(null);
+  };
+
+  const aiHandSlotsLabel = getAiHandSlotCount() === 0
+    ? 'empty'
+    : Array.from({ length: getAiHandSlotCount() }, (_, slotIndex) => `[${slotIndex + 1}]`).join(' ');
+  const bridgeDot = snapshot.enabled ? (snapshot.connected ? '#72c879' : '#d49b4c') : '#827d73';
+
+  const inputStyle: React.CSSProperties = {
+    width: '100%',
+    boxSizing: 'border-box',
+    background: '#100e0b',
+    color: '#eee',
+    border: '1px solid #5a4a2a',
+    borderRadius: 6,
+    padding: '6px 8px',
+    fontSize: 12,
+  };
+  const buttonStyle: React.CSSProperties = {
+    background: '#3a3326',
+    color: '#f0e9d8',
+    border: '1px solid #5a4a2a',
+    borderRadius: 6,
+    padding: '7px 12px',
+    cursor: 'pointer',
+    fontSize: 13,
+    fontWeight: 600,
+  };
+  const primaryButtonStyle: React.CSSProperties = {
+    ...buttonStyle,
+    background: '#4a3a1a',
+    color: '#ffe08a',
+    border: '1px solid #c9a24a',
+  };
+  const mapButtonStyle: React.CSSProperties = {
+    ...buttonStyle,
+    background: '#233a28',
+    color: '#d8f5d0',
+    border: '1px solid #5e9654',
+  };
+
+  // 4. Tabletop Mode OFF: render only a compact corner toggle pill.
+  if (!snapshot.enabled) {
+    return (
+      <button
+        type="button"
+        aria-label="Enable Tabletop Mode"
+        title="Enable Tabletop Mode"
+        onClick={() => setTabletopModeEnabled(true, aiSide)}
+        style={{
+          position: 'fixed',
+          bottom: 16,
+          left: 16,
+          zIndex: 150,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 7,
+          background: '#1c1710ee',
+          color: '#f0e9d8',
+          border: '1px solid #5a4a2a',
+          borderRadius: 999,
+          padding: '7px 12px',
+          cursor: 'pointer',
+          font: '600 12px system-ui',
+          boxShadow: '0 4px 18px #0009',
+        }}
+      >
+        <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: '#827d73' }} />
+        <span>Tabletop</span>
+      </button>
+    );
+  }
+
+  // 1. Full-Screen Opaque Overlay when activePrompt !== null (Truth Gate)
+  if (activePrompt !== null) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Tabletop Truth Gate"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 150,
+          background: '#0d0a07',
+          color: '#f0e9d8',
+          fontFamily: 'system-ui',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 20,
+          overflowY: 'auto',
+        }}
+      >
+        <div style={{
+          position: 'fixed',
+          top: 12,
+          right: 16,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          fontSize: 12,
+          color: '#cbbf9a',
+        }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: bridgeDot }} />
+            Bridge {snapshot.connected ? 'connected' : 'disconnected'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setTabletopModeEnabled(false, aiSide)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11, opacity: 0.8 }}
+          >
+            Exit Tabletop
+          </button>
+        </div>
+
+        <div style={{
+          width: '100%',
+          maxWidth: 540,
+          background: '#1c1710',
+          border: '2px solid #90753c',
+          borderRadius: 14,
+          padding: 22,
+          boxShadow: '0 16px 48px #000c',
+        }}>
+          {activePrompt.kind === 'ai_played_slot' && (
+            <div role="alert">
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
+                AI Card Play Confirmation
+                {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
+              </div>
+              <div style={{ fontSize: 18, fontWeight: 800, color: '#ffe4a8', marginBottom: 14, lineHeight: 1.35 }}>
+                {activePrompt.label}
+              </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    consumeAiHandSlot(activePrompt.cardId);
+                    advancePrompt();
+                    refreshTabletopBridgeSnapshot();
+                  }}
+                  style={{ ...primaryButtonStyle, flex: 1, padding: '11px 16px', fontSize: 14 }}
+                >
+                  Matches
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    consumeAiHandSlot(activePrompt.cardId);
+                    replaceActivePrompt({
+                      id: `ai-slot-mismatch-${activePrompt.id}`,
+                      kind: 'scan_card',
+                      side: activePrompt.side,
+                      deck: activePrompt.deck,
+                      blind: false,
+                      label: `Scan the actual physical card pulled from Slot #${activePrompt.slotIndex + 1}`,
+                      mismatch: {
+                        playedId: activePrompt.cardId,
+                        playedName: activePrompt.cardName,
+                        deck: activePrompt.deck,
+                      },
+                    });
+                    refreshTabletopBridgeSnapshot();
+                  }}
+                  style={{ ...buttonStyle, flex: 1, padding: '11px 16px', fontSize: 14, borderColor: '#a84d40', color: '#ffd1c8', background: '#4a231c' }}
+                >
+                  Wrong Card — Fix
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activePrompt.kind === 'scan_card' && (
+            <div role="status">
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
+                {activePrompt.step ? `Step ${activePrompt.step}` : 'Card Scan'}
+                {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
+              </div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 12 }}>
+                {activePrompt.label}
+              </div>
+              <div style={{
+                minHeight: 240,
+                border: '1px solid #5a4a2a',
+                borderRadius: 8,
+                background: '#000',
+                overflow: 'hidden',
+                display: 'grid',
+                placeItems: 'center',
+              }}>
+                <img
+                  src={`http://127.0.0.1:8766/stream?t=${activePrompt.id}&retry=${previewRetryCount}`}
+                  alt="Card scanner feed"
+                  onError={() => setPreviewReconnecting(true)}
+                  onLoad={() => setPreviewReconnecting(false)}
+                  style={{ display: previewReconnecting ? 'none' : 'block', width: '100%' }}
+                />
+                {previewReconnecting && (
+                  <div role="status" aria-live="polite" style={{ minHeight: 240, display: 'grid', placeItems: 'center', color: '#cbbf9a', fontSize: 14 }}>
+                    Reconnecting camera…
+                  </div>
+                )}
+              </div>
+              {snapshot.scanWarning && (
+                <div role="alert" style={{ marginTop: 10, color: '#ff9b9b', fontSize: 13 }}>{snapshot.scanWarning}</div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearPrompts();
+                    cancelPendingDrawSwaps();
+                    setWizardRunning(false);
+                    setRecoverWizardTurn(null);
+                    setMidDrawPrompt(null);
+                    setOpeningStatus(activePrompt.id.startsWith('mid-turn-draw-')
+                      ? 'Draw scan canceled'
+                      : 'Opening hand wizard canceled');
+                  }}
+                  style={buttonStyle}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activePrompt.kind === 'roll_action_dice' && (
+            <div role="status">
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
+                Physical Action Dice
+                {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
+              </div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+                {activePrompt.label}
+              </div>
+              <div style={{
+                padding: '10px 12px',
+                background: '#14110b',
+                border: '1px solid #403522',
+                borderRadius: 8,
+                marginBottom: 12,
+                minHeight: 38,
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 6,
+              }}>
+                <span style={{ fontSize: 12, color: '#cbbf9a', marginRight: 4 }}>
+                  Results ({actionRollEntry.length}/{activePrompt.count}):
+                </span>
+                {actionRollEntry.length === 0
+                  ? <span style={{ color: '#776', fontStyle: 'italic', fontSize: 12 }}>Select faces below…</span>
+                  : actionRollEntry.map((face, idx) => <DieTag key={`${face}-${idx}`} face={face} />)}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
+                {ACTION_FACES.filter((face) => face !== 'eye' || activePrompt.side === 'shadow').map((face) => {
+                  const disabled = actionRollEntry.length >= activePrompt.count
+                    || (activePrompt.side === 'shadow' && face === 'will');
+                  const faceInfo = FACE[face] ?? { label: face, bg: '#555' };
+                  return (
+                    <button
+                      type="button"
+                      key={face}
+                      disabled={disabled}
+                      onClick={() => setActionRollEntry((faces) => [...faces, face])}
+                      style={{
+                        ...buttonStyle,
+                        background: faceInfo.bg,
+                        color: '#fff',
+                        border: '1px solid #ffffff33',
+                        opacity: disabled ? 0.4 : 1,
+                        cursor: disabled ? 'default' : 'pointer',
+                      }}
+                    >
+                      {faceName(face)}
+                    </button>
+                  );
+                })}
+              </div>
+              {error && <div role="alert" style={{ marginBottom: 10, color: '#ff9b9b', fontSize: 13 }}>{error}</div>}
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    disabled={actionRollEntry.length === 0}
+                    onClick={() => setActionRollEntry((faces) => faces.slice(0, -1))}
+                    style={{ ...buttonStyle, opacity: actionRollEntry.length === 0 ? 0.5 : 1 }}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionRollEntry.length === 0}
+                    onClick={() => setActionRollEntry([])}
+                    style={{ ...buttonStyle, opacity: actionRollEntry.length === 0 ? 0.5 : 1 }}
+                  >
+                    Clear
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={actionRollEntry.length !== activePrompt.count}
+                  onClick={() => queue(() => {
+                    applyPhysicalActionRoll(activePrompt.id, activePrompt.side, actionRollEntry);
+                    advancePrompt();
+                  })}
+                  style={{ ...primaryButtonStyle, opacity: actionRollEntry.length === activePrompt.count ? 1 : 0.45 }}
+                >
+                  Submit
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activePrompt.kind === 'roll_combat_dice' && (
+            <div role="status">
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
+                Physical Combat Dice
+                {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
+              </div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+                {activePrompt.label}
+              </div>
+              <input
+                autoFocus
+                aria-label="Physical combat die results"
+                value={combatRollEntry}
+                onChange={(event) => setCombatRollEntry(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  queue(() => {
+                    const dice = parseD6(combatRollEntry);
+                    if (dice.length !== activePrompt.count) throw new Error(`Enter exactly ${activePrompt.count} die results.`);
+                    queueCombatRoll(activePrompt.side, activePrompt.count, dice, [], activePrompt.id);
+                    advancePrompt();
+                  });
+                }}
+                placeholder="Enter comma-separated d6 results (e.g. 1, 4, 6)"
+                style={{ ...inputStyle, fontSize: 15, padding: '10px 12px' }}
+              />
+              {error && <div role="alert" style={{ marginTop: 8, color: '#ff9b9b', fontSize: 13 }}>{error}</div>}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
+                <button
+                  type="button"
+                  onClick={() => queue(() => {
+                    const dice = parseD6(combatRollEntry);
+                    if (dice.length !== activePrompt.count) throw new Error(`Enter exactly ${activePrompt.count} die results.`);
+                    queueCombatRoll(activePrompt.side, activePrompt.count, dice, [], activePrompt.id);
+                    advancePrompt();
+                  })}
+                  style={primaryButtonStyle}
+                >
+                  Submit
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Categorize legal actions for Mode B when activePrompt === null
+  const showModeBOverlay = Boolean(view && yourTurn && !gameOver && !mapOpen);
+
+  return (
+    <>
+      {/* 2. Minimal Top Bar when activePrompt === null */}
+      <header style={{
+        position: 'fixed',
+        top: 0,
+        left: 0,
+        right: 0,
+        zIndex: 155,
+        minHeight: 44,
+        background: '#18130ce8',
+        borderBottom: '1px solid #5a4a2a',
+        color: '#f0e9d8',
+        fontFamily: 'system-ui',
+        fontSize: 12,
+        display: 'flex',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: 12,
+        padding: '6px 14px',
+        boxShadow: '0 4px 16px #0009',
+      }}>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontWeight: 600 }}>
+          <input
+            type="checkbox"
+            checked={snapshot.enabled}
+            onChange={(event) => setTabletopModeEnabled(event.currentTarget.checked, aiSide)}
+          />
+          Enable Tabletop Mode
+        </label>
+
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: snapshot.connected ? '#8c8' : '#d89b5a' }}>
+          <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: bridgeDot }} />
+          Bridge {snapshot.connected ? 'connected' : 'disconnected'}
+        </span>
+
+        <span style={{ color: '#cbbf9a' }}>
+          AI Hand (L→R): <b style={{ color: '#ffe4a8' }}>{aiHandSlotsLabel}</b>
+        </span>
+
+        {view && (
+          <span style={{ color: '#a89f87', fontSize: 11 }}>
+            Turn {view.turn} · {phaseLabel(view.phase)} · {gameOver ? 'Game Over' : yourTurn ? 'Your Turn' : 'Waiting…'}
+          </span>
+        )}
+
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
+          {snapshot.scanWarning && (
+            <span role="alert" style={{ color: '#ff9b9b', fontSize: 11 }}>{snapshot.scanWarning}</span>
+          )}
+          {openingStatus && (
+            <span role="status" style={{ color: '#cbbf9a', fontSize: 11 }}>{openingStatus}</span>
+          )}
+          {view && yourTurn && !gameOver && (
+            <button
+              type="button"
+              onClick={() => setMapOpen((open) => !open)}
+              style={mapOpen ? primaryButtonStyle : mapButtonStyle}
+            >
+              {mapOpen ? 'Show Controls' : 'Open Map'}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Tabletop Settings"
+            aria-expanded={settingsOpen}
+            onClick={() => setSettingsOpen((open) => !open)}
+            style={{ ...buttonStyle, padding: '5px 10px' }}
+          >
+            ⚙
+          </button>
+        </div>
+      </header>
+
+      {/* Settings Drawer */}
+      {settingsOpen && (
+        <div
+          role="dialog"
+          aria-label="Tabletop Settings"
+          style={{
+            position: 'fixed',
+            top: 48,
+            right: 12,
+            zIndex: 160,
+            width: 340,
+            maxWidth: 'calc(100vw - 24px)',
+            maxHeight: '80vh',
+            overflowY: 'auto',
+            background: '#1c1710',
+            border: '1px solid #5a4a2a',
+            borderRadius: 10,
+            padding: 14,
+            color: '#eee',
+            fontFamily: 'system-ui',
+            fontSize: 12,
+            boxShadow: '0 10px 36px #000c',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <strong style={{ color: '#e6b85a', fontSize: 13 }}>Tabletop Settings</strong>
+            <button type="button" onClick={() => setSettingsOpen(false)} style={{ ...buttonStyle, padding: '2px 8px', fontSize: 11 }}>
+              Close
+            </button>
+          </div>
+
+          <div style={{ marginBottom: 10 }}>
+            <div style={{ color: '#cbbf9a', fontWeight: 600, marginBottom: 6 }}>Physical dice</div>
+            {([
+              ['actionDice', 'Action Dice'],
+              ['combatDice', 'Combat Dice'],
+            ] as const).map(([kind, label]) => (
+              <div key={kind} style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 5 }}>
+                <span style={{ width: 92, color: '#cbbf9a' }}>{label}</span>
+                {(['human', 'ai'] as const).map((player) => (
+                  <label key={player} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={physicalDiceConfig[kind][player]}
+                      onChange={(event) => updatePhysicalDiceConfig(kind, player, event.currentTarget.checked)}
+                    />
+                    {player === 'human' ? 'Human' : 'AI'}
+                  </label>
+                ))}
+              </div>
+            ))}
+          </div>
+
+          {!openingHandSynced && (
+            <button
+              type="button"
+              disabled={!aiSide || !onResyncOpeningHand || wizardRunning}
+              onClick={() => {
+                if (!aiSide) return;
+                setOpeningStatus('');
+                clearPrompts();
+                setPromptQueue(buildOpeningHandPrompts(aiSide));
+                setWizardRunning(true);
+                setSettingsOpen(false);
+              }}
+              style={{
+                ...buttonStyle,
+                width: '100%',
+                marginBottom: 10,
+                opacity: aiSide && onResyncOpeningHand && !wizardRunning ? 1 : 0.55,
+              }}
+            >
+              Start Opening Hand Wizard
+            </button>
+          )}
+
+          <div style={{ borderTop: '1px solid #403522', paddingTop: 8 }}>
+            <button
+              type="button"
+              onClick={() => setDebugOpen((open) => !open)}
+              style={{
+                background: 'none',
+                border: 0,
+                padding: 0,
+                color: '#cbbf9a',
+                cursor: 'pointer',
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              {debugOpen ? '▾ Debug & Manual Queue Controls' : '▸ Debug & Manual Queue Controls'}
+            </button>
+
+            {debugOpen && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ color: '#a89f87', fontSize: 11, marginBottom: 8 }}>
+                  Queued: action {snapshot.queuedOverrideCounts.actionRolls}, Hunt tiles {snapshot.queuedOverrideCounts.huntTiles}, Hunt rolls {snapshot.queuedOverrideCounts.huntRolls}, Combat {snapshot.queuedOverrideCounts.combatRolls}, cards {snapshot.queuedOverrideCounts.cardDraws}
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginBottom: 8 }}>
+                  <select
+                    aria-label="Event card deck to scan"
+                    value={scanDeck}
+                    onChange={(event) => {
+                      if (event.currentTarget.value === 'character' || event.currentTarget.value === 'strategy') setScanDeck(event.currentTarget.value);
+                    }}
+                    style={{ ...inputStyle, width: 96 }}
+                  >
+                    <option value="character">Character</option>
+                    <option value="strategy">Strategy</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={wizardRunning}
+                    onClick={() => {
+                      enqueuePrompt({
+                        id: `manual-fp-draw-${scanDeck}-${Date.now()}`,
+                        kind: 'scan_card',
+                        side: 'fp',
+                        deck: scanDeck,
+                        blind: false,
+                        label: `Scan Free Peoples ${scanDeck === 'character' ? 'Character' : 'Strategy'} Event card`,
+                      });
+                      setSettingsOpen(false);
+                    }}
+                    style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, opacity: wizardRunning ? 0.55 : 1 }}
+                  >
+                    Scan FP Draw
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!aiSide || wizardRunning}
+                    onClick={() => {
+                      if (!aiSide) return;
+                      enqueuePrompt({
+                        id: `manual-ai-draw-${scanDeck}-${Date.now()}`,
+                        kind: 'scan_card',
+                        side: aiSide,
+                        deck: scanDeck,
+                        blind: true,
+                        label: `Scan AI ${scanDeck === 'character' ? 'Character' : 'Strategy'} Event card (blind)`,
+                      });
+                      setSettingsOpen(false);
+                    }}
+                    style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, opacity: aiSide && !wizardRunning ? 1 : 0.55 }}
+                  >
+                    Scan AI Draw
+                  </button>
+                </div>
+
+                <label style={{ display: 'block', marginTop: 6, color: '#cbbf9a', fontSize: 11 }}>
+                  Action Dice (faces, comma-separated)
+                </label>
+                <div style={{ display: 'flex', gap: 5, marginTop: 3 }}>
+                  <select value={actionSide} onChange={(event) => setSelectSide(event.currentTarget.value, setActionSide)} style={{ ...inputStyle, width: 88 }}>
+                    <option value="fp">FP</option>
+                    <option value="shadow">Shadow</option>
+                  </select>
+                  <input value={actionDice} onChange={(event) => setActionDice(event.currentTarget.value)} style={inputStyle} />
+                  <button type="button" style={{ ...buttonStyle, padding: '4px 8px', fontSize: 11 }} onClick={() => queue(() => queueActionRoll(actionSide, parseActionFaces(actionDice)))}>
+                    Queue
+                  </button>
+                </div>
+
+                <label style={{ display: 'block', marginTop: 8, color: '#cbbf9a', fontSize: 11 }}>
+                  Hunt Roll (level / rerolls / dice / reroll dice)
+                </label>
+                <div style={{ display: 'flex', gap: 4, marginTop: 3 }}>
+                  <input aria-label="Hunt level" value={huntLevel} onChange={(event) => setHuntLevel(event.currentTarget.value)} style={{ ...inputStyle, width: 40 }} />
+                  <input aria-label="Hunt re-roll allowance" value={huntRerolls} onChange={(event) => setHuntRerolls(event.currentTarget.value)} style={{ ...inputStyle, width: 40 }} />
+                  <input aria-label="Hunt dice" value={huntDice} onChange={(event) => setHuntDice(event.currentTarget.value)} style={inputStyle} />
+                  <input aria-label="Hunt re-roll dice" value={huntRerollDice} onChange={(event) => setHuntRerollDice(event.currentTarget.value)} placeholder="re-rolls" style={inputStyle} />
+                  <button
+                    type="button"
+                    style={{ ...buttonStyle, padding: '4px 8px', fontSize: 11 }}
+                    onClick={() => queue(() => queueHuntRoll(parseCount(huntLevel, 'Hunt level'), parseCount(huntRerolls, 'Hunt re-rolls'), parseD6(huntDice), huntRerollDice.trim() ? parseD6(huntRerollDice) : []))}
+                  >
+                    Queue
+                  </button>
+                </div>
+
+                <label style={{ display: 'block', marginTop: 8, color: '#cbbf9a', fontSize: 11 }}>
+                  Hunt Tile reference
+                </label>
+                <div style={{ display: 'flex', gap: 5, marginTop: 3 }}>
+                  <input value={huntTile} onChange={(event) => setHuntTile(event.currentTarget.value)} placeholder="std:0 or spec:sh-char-17" style={inputStyle} />
+                  <button type="button" style={{ ...buttonStyle, padding: '4px 8px', fontSize: 11 }} onClick={() => queue(() => queueHuntTile(parseTileRef(huntTile)))}>
+                    Queue
+                  </button>
+                </div>
+
+                <label style={{ display: 'block', marginTop: 8, color: '#cbbf9a', fontSize: 11 }}>
+                  Combat Dice (dice / re-rolls)
+                </label>
+                <div style={{ display: 'flex', gap: 5, marginTop: 3 }}>
+                  <select value={combatSide} onChange={(event) => setSelectSide(event.currentTarget.value, setCombatSide)} style={{ ...inputStyle, width: 88 }}>
+                    <option value="fp">FP</option>
+                    <option value="shadow">Shadow</option>
+                  </select>
+                  <input aria-label="Combat dice" value={combatDice} onChange={(event) => setCombatDice(event.currentTarget.value)} style={inputStyle} />
+                  <input aria-label="Combat re-roll dice" value={combatRerollDice} onChange={(event) => setCombatRerollDice(event.currentTarget.value)} placeholder="re-rolls" style={inputStyle} />
+                  <button
+                    type="button"
+                    style={{ ...buttonStyle, padding: '4px 8px', fontSize: 11 }}
+                    onClick={() => queue(() => {
+                      const dice = parseD6(combatDice);
+                      queueCombatRoll(combatSide, dice.length, dice, combatRerollDice.trim() ? parseD6(combatRerollDice) : []);
+                    })}
+                  >
+                    Queue
+                  </button>
+                </div>
+
+                {error && <div role="alert" style={{ marginTop: 7, color: '#ff9b9b', fontSize: 11 }}>{error}</div>}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3. Mode B Simple-Action Controls (on human's turn unless Open Map is active) */}
+      {showModeBOverlay && view && (
+        <ModeBOverlay
+          view={view}
+          me={me}
+          legalActions={legalActions}
+          activeDie={activeDie}
+          busy={busy}
+          errorMsg={errorMsg}
+          pendingDiePick={pendingDiePick}
+          mordorHeld={mordorHeld}
+          skipPicking={skipPicking}
+          ringFrom={ringFrom}
+          eventsExpanded={eventsExpanded}
+          onSelectDie={(face) => {
+            setPendingDiePick(null);
+            setSkipPicking(false);
+            setSelectedDie((prev) => (prev === face ? null : face));
+          }}
+          onSubmit={submitModeBAction}
+          onCancelDiePick={() => setPendingDiePick(null)}
+          onSetMordorHeld={setMordorHeld}
+          onToggleSkipPicking={() => setSkipPicking((v) => !v)}
+          onSetRingFrom={setRingFrom}
+          onToggleEvents={() => setEventsExpanded((v) => !v)}
+          onOpenMap={() => setMapOpen(true)}
+          buttonStyle={buttonStyle}
+          primaryButtonStyle={primaryButtonStyle}
+          mapButtonStyle={mapButtonStyle}
+        />
+      )}
+    </>
+  );
+}
+
+function ModeBOverlay({
+  view,
+  me,
+  legalActions,
+  activeDie,
+  busy,
+  errorMsg,
+  pendingDiePick,
+  mordorHeld,
+  skipPicking,
+  ringFrom,
+  eventsExpanded,
+  onSelectDie,
+  onSubmit,
+  onCancelDiePick,
+  onSetMordorHeld,
+  onToggleSkipPicking,
+  onSetRingFrom,
+  onToggleEvents,
+  onOpenMap,
+  buttonStyle,
+  primaryButtonStyle,
+  mapButtonStyle,
+}: {
+  view: GameState;
+  me: Side;
+  legalActions: WotrAction[];
+  activeDie: DieFace | null;
+  busy: boolean;
+  errorMsg: string | null;
+  pendingDiePick: WotrAction | null;
+  mordorHeld: WotrAction | null;
+  skipPicking: boolean;
+  ringFrom: DieFace | null;
+  eventsExpanded: boolean;
+  onSelectDie: (face: DieFace | null) => void;
+  onSubmit: (a: WotrAction) => void;
+  onCancelDiePick: () => void;
+  onSetMordorHeld: (a: WotrAction | null) => void;
+  onToggleSkipPicking: () => void;
+  onSetRingFrom: (face: DieFace | null) => void;
+  onToggleEvents: () => void;
+  onOpenMap: () => void;
+  buttonStyle: React.CSSProperties;
+  primaryButtonStyle: React.CSSProperties;
+  mapButtonStyle: React.CSSProperties;
+}) {
+  const orderedActions = useMemo(() => inNationOrder(legalActions), [legalActions]);
+  const filteredActions = useMemo(() => {
+    if (!activeDie) return orderedActions;
+    return orderedActions.filter((a) => dieAllowsAction(a, view, me, activeDie));
+  }, [orderedActions, activeDie, view, me]);
+
+  const spatialLabels = useMemo(() => spatialActionSummary(filteredActions), [filteredActions]);
+  const allSpatialLabels = useMemo(() => spatialActionSummary(orderedActions), [orderedActions]);
+
+  const pendingChoice = view.pendingChoice;
+  const isSimplePending = !!pendingChoice && (
+    SIMPLE_PENDING_KINDS.has(pendingChoice.kind)
+    || (pendingChoice.kind === 'eventTarget' && eventChoiceInModal(orderedActions))
+  );
+
+  // Action groupings for non-pendingChoice or mid-action states
+  const enterMordorAct = orderedActions.find((a) => a.kind === 'enterMordor');
+  const skipFellowshipAct = orderedActions.find((a) => a.kind === 'skipFellowshipPhase');
+  const changeGuideActs = orderedActions.filter((a): a is Extract<WotrAction, { kind: 'changeGuide' }> => a.kind === 'changeGuide');
+  const allocateHuntActs = orderedActions.filter((a): a is Extract<WotrAction, { kind: 'allocateHunt' }> => a.kind === 'allocateHunt');
+
+  const passAct = orderedActions.find((a) => a.kind === 'pass');
+  const doneAct = orderedActions.find((a) =>
+    a.kind === 'charMove2'
+    || (a.kind === 'armyMove2' && a.done)
+    || (a.kind === 'recruitSecond' && a.done)
+    || (a.kind === 'eventTarget' && a.done)
+    || a.kind === 'freeCharEvent',
+  );
+
+  const ringActs = orderedActions.filter((a): a is Extract<WotrAction, { kind: 'useElvenRing' }> => a.kind === 'useElvenRing');
+  const ringFromFaces = [...new Set(ringActs.map((a) => a.from))];
+
+  const skipActs = filteredActions.filter((a): a is Extract<WotrAction, { kind: 'skipDie' }> => a.kind === 'skipDie');
+  const skipFaces = [...new Set(skipActs.map((a) => a.face))];
+
+  const simpleResolutionActs = filteredActions.filter((a) =>
+    a.kind === 'moveFellowship'
+    || a.kind === 'hideFellowship'
+    || a.kind === 'drawEvent'
+    || a.kind === 'diplomaticAction'
+    || a.kind === 'companionMuster'
+    || a.kind === 'sarumanMuster'
+    || a.kind === 'bringUpgrade'
+    || a.kind === 'forceDiscardCard',
+  );
+
+  const playEventActs = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Extract<WotrAction, { kind: 'playEvent' }>[] = [];
+    for (const a of filteredActions) {
+      if (a.kind !== 'playEvent' || seen.has(a.cardId)) continue;
+      seen.add(a.cardId);
+      out.push(a);
+    }
+    return out;
+  }, [filteredActions]);
+
+  // Any remaining non-spatial pendingChoice actions (advanceChoice, relieveAdvance, besiegerAdvance, simple eventTarget, etc.)
+  const simplePendingActs = orderedActions.filter((a) => !isSpatialAction(a) && a !== doneAct && a !== passAct);
+
+  const myDice = view.dice[me] ?? [];
+  const myUsedDice = view.usedDice?.[me] ?? [];
+
+  const handleFellowshipClick = (action: WotrAction) => {
+    if (enterMordorAct && (action.kind === 'skipFellowshipPhase' || action.kind === 'changeGuide')) {
+      onSetMordorHeld(action);
+      return;
+    }
+    onSubmit(action);
+  };
+
+  return (
+    <div style={{
+      position: 'fixed',
+      inset: 0,
+      top: 44,
+      zIndex: 52,
+      background: '#0e0b08',
+      color: '#f0e9d8',
+      fontFamily: 'system-ui',
+      overflowY: 'auto',
+      padding: '20px 16px 36px',
+    }}>
+      <div style={{ maxWidth: 740, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {/* Header & Context Strip */}
+        <div style={{
+          background: '#1c1710',
+          border: '1px solid #5a4a2a',
+          borderRadius: 10,
+          padding: '12px 16px',
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+        }}>
+          <div>
+            <div style={{ fontSize: 16, fontWeight: 700, color: '#ffe4a8' }}>
+              {me === 'fp' ? 'Free Peoples' : 'Shadow'} — {phaseLabel(view.phase)}
+            </div>
+            <div style={{ fontSize: 12, color: '#cbbf9a', marginTop: 3 }}>
+              Corruption: <b>{view.fellowship.corruption}/12</b> · Progress: <b>{view.fellowship.progress}</b> · Fellowship:{' '}
+              <b>{view.fellowship.hidden ? 'Hidden' : 'Revealed'}</b> · Hunt Box: <b>{view.hunt.box}</b>
+            </div>
+          </div>
+          <button type="button" onClick={onOpenMap} style={mapButtonStyle}>
+            🗺 Open Map
+          </button>
+        </div>
+
+        {errorMsg && (
+          <div role="alert" style={{ background: '#5b1e1e', border: '1px solid #a8413a', color: '#fff', padding: '8px 12px', borderRadius: 8, fontSize: 13 }}>
+            ⚠ {errorMsg}
+          </div>
+        )}
+
+        {/* Inline Die Disambiguation Prompt */}
+        {pendingDiePick && (
+          <div style={{
+            background: '#3a2a12',
+            border: '2px solid #c9a24a',
+            borderRadius: 10,
+            padding: 14,
+          }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+              Which die pays for {pendingDiePick.kind === 'playEvent' ? cardName(pendingDiePick.cardId) : describeAction(pendingDiePick, view)}?
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              {dieOptions(pendingDiePick, view, me).map((face) => (
+                <button
+                  key={face}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    onCancelDiePick();
+                    onSubmit({ ...pendingDiePick, die: face } as WotrAction);
+                  }}
+                  style={{ cursor: 'pointer', background: 'none', border: 0, padding: 0 }}
+                >
+                  <DieTag face={face} />
+                </button>
+              ))}
+              <button type="button" onClick={onCancelDiePick} style={{ ...buttonStyle, marginLeft: 'auto', padding: '4px 10px', fontSize: 12 }}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Simple PendingChoice & Mid-Action Prompts (Combat, Hunt, Discard, Guide, Done, etc.) */}
+        {pendingChoice && (isSimplePending || simplePendingActs.length > 0 || !!doneAct) && !isSimpleChoiceEmpty(pendingChoice.kind, simplePendingActs, !!doneAct) && (
+          <section style={{ background: '#1c1710', border: '1px solid #7a5f24', borderRadius: 10, padding: 16 }}>
+            {view.pendingCombat && (
+              <div style={{ borderBottom: '1px solid #3a3020', paddingBottom: 10, marginBottom: 12, fontSize: 13 }}>
+                <div style={{ color: '#e6b85a', fontWeight: 700, textTransform: 'uppercase', fontSize: 11, letterSpacing: 0.8 }}>
+                  {view.pendingCombat.siege ? '⚔ Siege' : '⚔ Battle'} — Round {view.pendingCombat.round + 1}
+                </div>
+                <div style={{ marginTop: 3 }}>
+                  <b>{view.pendingCombat.attacker === 'fp' ? 'Free Peoples' : 'Shadow'}</b> attacks{' '}
+                  <b>{regionName(view.pendingCombat.to)}</b> (from {regionName(view.pendingCombat.from)})
+                </div>
+                <div style={{ marginTop: 4, color: '#cbbf9a', fontSize: 12 }}>
+                  Attacker hits: <b>{view.pendingCombat.atkHits}</b> · Defender hits: <b>{view.pendingCombat.defHits}</b>
+                  {view.pendingCombat.atkRoll ? ` · Atk roll: [${view.pendingCombat.atkRoll.dice.join(', ')}]` : ''}
+                  {view.pendingCombat.defRoll ? ` · Def roll: [${view.pendingCombat.defRoll.dice.join(', ')}]` : ''}
+                </div>
+              </div>
+            )}
+
+            <div style={{ fontSize: 16, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+              {pendingChoice.kind === 'eventTarget'
+                ? `${cardName(((pendingChoice.data as { card?: string } | undefined)?.card) ?? '')} — Choose Resolution`
+                : CHOICE_HEADING[pendingChoice.kind] ?? pendingChoice.kind}
+            </div>
+
+            {pendingChoice.kind === 'huntDamage' && (
+              <div style={{ fontSize: 13, color: '#e9b', marginBottom: 10 }}>
+                Hunt damage: <b>{(pendingChoice.data as { damage?: number } | undefined)?.damage ?? '?'}</b>
+                {(pendingChoice.data as { source?: string } | undefined)?.source
+                  ? ` (${(pendingChoice.data as { source?: string }).source})`
+                  : ''}
+              </div>
+            )}
+
+            {pendingChoice.kind === 'discardCard' && (
+              <div style={{ fontSize: 13, color: '#cbbf9a', marginBottom: 10 }}>
+                You hold {view.cards[me].hand.length} cards (hand limit is 6). Choose a card to discard:
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {doneAct && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onSubmit(doneAct)}
+                  style={primaryButtonStyle}
+                >
+                  {describeAction(doneAct, view)}
+                </button>
+              )}
+              {simplePendingActs.map((action, index) => (
+                <button
+                  key={index}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onSubmit(action)}
+                  style={{ ...primaryButtonStyle, textAlign: 'left' }}
+                >
+                  {action.kind === 'playCombatCard' && action.cardId
+                    ? combatTitle(action.cardId)
+                    : describeAction(action, view)}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Fellowship Phase Controls */}
+        {!pendingChoice && view.phase === 'fellowship' && (
+          <section style={{ background: '#1c1710', border: '1px solid #5a4a2a', borderRadius: 10, padding: 16 }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: '#e6b85a', marginBottom: 10 }}>
+              Fellowship Phase (Guide: {charName(view.fellowship.guide)})
+            </div>
+
+            {enterMordorAct && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onSubmit(enterMordorAct)}
+                style={{
+                  ...buttonStyle,
+                  width: '100%',
+                  marginBottom: 10,
+                  background: '#5a1f12',
+                  color: '#ffd0a0',
+                  border: '1px solid #b4502a',
+                  fontSize: 15,
+                  padding: '10px 14px',
+                }}
+              >
+                🌋 Enter Mordor
+              </button>
+            )}
+
+            {mordorHeld && enterMordorAct && (
+              <div style={{
+                background: '#3a2a12',
+                border: '1px solid #6a531f',
+                borderRadius: 8,
+                padding: 10,
+                marginBottom: 10,
+                fontSize: 13,
+                color: '#f0d090',
+              }}>
+                <div style={{ marginBottom: 8 }}>
+                  ⚑ The Fellowship has not entered Mordor. {mordorHeld.kind === 'changeGuide' ? 'Changing the Guide ends the Fellowship phase' : 'Ending the Fellowship phase'} means it cannot enter until next turn.
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button type="button" disabled={busy} onClick={() => { onSetMordorHeld(null); onSubmit(enterMordorAct); }} style={primaryButtonStyle}>
+                    Enter Mordor first
+                  </button>
+                  <button type="button" disabled={busy} onClick={() => { const a = mordorHeld; onSetMordorHeld(null); onSubmit(a); }} style={buttonStyle}>
+                    {mordorHeld.kind === 'changeGuide' ? 'Change Guide anyway' : 'End phase anyway'}
+                  </button>
+                  <button type="button" onClick={() => onSetMordorHeld(null)} style={buttonStyle}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {skipFellowshipAct && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleFellowshipClick(skipFellowshipAct)}
+                  style={primaryButtonStyle}
+                >
+                  {describeAction(skipFellowshipAct, view)}
+                </button>
+              )}
+              {changeGuideActs.map((action) => (
+                <button
+                  key={action.companion}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleFellowshipClick(action)}
+                  style={buttonStyle}
+                >
+                  {describeAction(action, view)}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Hunt Allocation Phase Controls */}
+        {!pendingChoice && view.phase === 'huntAllocation' && allocateHuntActs.length > 0 && (
+          <section style={{ background: '#1c1710', border: '1px solid #5a4a2a', borderRadius: 10, padding: 16 }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: '#e6b85a', marginBottom: 10 }}>
+              Hunt Allocation
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {allocateHuntActs.map((action) => (
+                <button
+                  key={action.dice}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onSubmit(action)}
+                  style={primaryButtonStyle}
+                >
+                  {describeAction(action, view)}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Action Resolution Controls */}
+        {!pendingChoice && view.phase === 'actionResolution' && (
+          <section style={{ background: '#1c1710', border: '1px solid #5a4a2a', borderRadius: 10, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {/* Die-Face Selector */}
+            {!pendingChoice && (
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                  <span style={{ fontSize: 12, color: '#cbbf9a', fontWeight: 600 }}>
+                    Action Dice ({myDice.length} left{activeDie ? ` · filtering by ${faceName(activeDie)}` : ''})
+                  </span>
+                  {activeDie && (
+                    <button type="button" onClick={() => onSelectDie(null)} style={{ ...buttonStyle, padding: '2px 8px', fontSize: 11 }}>
+                      Show all dice
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  {myDice.length === 0 && <span style={{ fontSize: 12, color: '#776', fontStyle: 'italic' }}>No unused dice</span>}
+                  {myDice.map((face, index) => {
+                    const info = FACE[face] ?? { label: face, bg: '#555' };
+                    const selected = activeDie === face;
+                    return (
+                      <button
+                        key={`die-${index}`}
+                        type="button"
+                        onClick={() => onSelectDie(face)}
+                        style={{
+                          background: info.bg,
+                          color: '#fff',
+                          borderRadius: 6,
+                          padding: '6px 11px',
+                          fontSize: 13,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          border: selected ? '2px solid #ffe08a' : '2px solid transparent',
+                          boxShadow: selected ? '0 0 8px #ffd86a' : undefined,
+                        }}
+                      >
+                        {info.label}
+                      </button>
+                    );
+                  })}
+                  {myUsedDice.map((face, index) => {
+                    const info = FACE[face] ?? { label: face, bg: '#555' };
+                    return (
+                      <span
+                        key={`used-${index}`}
+                        style={{
+                          background: info.bg,
+                          color: '#fff',
+                          borderRadius: 6,
+                          padding: '6px 11px',
+                          fontSize: 13,
+                          fontWeight: 600,
+                          opacity: 0.35,
+                        }}
+                      >
+                        {info.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Done / Pass Prominent Button */}
+            {(doneAct || view.phase === 'actionResolution') && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {doneAct && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onSubmit(doneAct)}
+                    style={{ ...primaryButtonStyle, flex: 1 }}
+                  >
+                    {describeAction(doneAct, view)}
+                  </button>
+                )}
+                {!doneAct && (
+                  <button
+                    type="button"
+                    disabled={busy || !passAct || !!activeDie}
+                    title={activeDie ? 'Clear die selection to Pass' : !passAct ? 'Pass is only legal when you have fewer Action dice than your opponent' : undefined}
+                    onClick={() => passAct && onSubmit(passAct)}
+                    style={{
+                      ...primaryButtonStyle,
+                      flex: 1,
+                      opacity: !passAct || !!activeDie ? 0.45 : 1,
+                      cursor: !passAct || !!activeDie ? 'default' : 'pointer',
+                    }}
+                  >
+                    Pass
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Simple Action Resolution Buttons */}
+            {simpleResolutionActs.length > 0 && (
+              <div>
+                <div style={{ fontSize: 12, color: '#cbbf9a', fontWeight: 600, marginBottom: 6 }}>
+                  Simple Actions
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {simpleResolutionActs.map((action, index) => {
+                    const opts = dieOptions(action, view, me);
+                    const displayDie = activeDie ?? trivialDie(opts, action.kind) ?? (opts.length === 1 ? opts[0] : null);
+                    return (
+                      <button
+                        key={index}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onSubmit(action)}
+                        style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 8 }}
+                      >
+                        {displayDie && <DieTag face={displayDie} />}
+                        <span>{describeAction(action, view)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Elven Ring Controls */}
+            {ringActs.length > 0 && (
+              <div style={{ borderTop: '1px solid #332a1c', paddingTop: 10 }}>
+                <div style={{ fontSize: 12, color: '#cbbf9a', fontWeight: 600, marginBottom: 6 }}>
+                  Elven Rings ({view.elvenRings.filter((r) => r === me).length} ready)
+                </div>
+                {!ringFrom ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <span style={{ fontSize: 12, color: '#a89f87' }}>Change die:</span>
+                    {ringFromFaces.map((from) => (
+                      <button
+                        key={from}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onSetRingFrom(from)}
+                        style={buttonStyle}
+                      >
+                        {faceName(from)} → …
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <span style={{ fontSize: 12, color: '#ffe4a8' }}>Change {aFace(ringFrom)} die to:</span>
+                    {ringActs.filter((a) => a.from === ringFrom).map((action) => (
+                      <button
+                        key={`${action.from}-${action.to}`}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          onSetRingFrom(null);
+                          onSubmit(action);
+                        }}
+                        style={primaryButtonStyle}
+                      >
+                        {action.to === 'eye' ? 'Eye (→ Hunt Box)' : faceName(action.to)}
+                      </button>
+                    ))}
+                    <button type="button" onClick={() => onSetRingFrom(null)} style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11 }}>
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Play Event Card from Hand */}
+            {playEventActs.length > 0 && (
+              <div style={{ borderTop: '1px solid #332a1c', paddingTop: 10 }}>
+                <button
+                  type="button"
+                  onClick={onToggleEvents}
+                  style={{ background: 'none', border: 0, padding: 0, color: '#cbbf9a', cursor: 'pointer', fontSize: 12, fontWeight: 600 }}
+                >
+                  {eventsExpanded ? `▾ Event Cards in Hand (${playEventActs.length})` : `▸ Play Event Card from Hand (${playEventActs.length})`}
+                </button>
+                {eventsExpanded && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                    {playEventActs.map((action) => {
+                      const opts = dieOptions(action, view, me);
+                      const displayDie = activeDie ?? trivialDie(opts, action.kind) ?? (opts.length === 1 ? opts[0] : null);
+                      const title = EVENT_BY_ID[action.cardId]?.name ?? cardName(action.cardId);
+                      return (
+                        <button
+                          key={action.cardId}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onSubmit(action)}
+                          style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 7 }}
+                        >
+                          {displayDie && <DieTag face={displayDie} />}
+                          <span>{title}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Discard Die (skipDie) */}
+            {skipActs.length > 0 && (
+              <div style={{ borderTop: '1px solid #332a1c', paddingTop: 10 }}>
+                {skipFaces.length === 1 ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onSubmit(skipActs[0]!)}
+                    style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 8 }}
+                  >
+                    <DieTag face={skipFaces[0]!} />
+                    <span>Discard {aFace(skipFaces[0]!)} die</span>
+                  </button>
+                ) : (
+                  <div>
+                    <button type="button" disabled={busy} onClick={onToggleSkipPicking} style={buttonStyle}>
+                      Discard an Action die (no effect)
+                    </button>
+                    {skipPicking && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8, alignItems: 'center' }}>
+                        <span style={{ fontSize: 12, color: '#cbbf9a' }}>Discard:</span>
+                        {skipFaces.map((face) => (
+                          <button
+                            key={face}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onSubmit({ kind: 'skipDie', face })}
+                            style={{ cursor: 'pointer', background: 'none', border: 0, padding: 0 }}
+                          >
+                            <DieTag face={face} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Spatial Actions -> Open Map Prompt */}
+        {(spatialLabels.length > 0 || (activeDie && allSpatialLabels.length > 0)) && (
+          <section style={{
+            background: '#19291b',
+            border: '1px solid #4e7d46',
+            borderRadius: 10,
+            padding: 16,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 700, color: '#cfe6c0' }}>
+                Map Actions Available
+              </div>
+              <div style={{ fontSize: 12, color: '#a8cca0', marginTop: 3 }}>
+                {(spatialLabels.length > 0 ? spatialLabels : allSpatialLabels).join(' · ')}
+              </div>
+            </div>
+            <button type="button" onClick={onOpenMap} style={{ ...mapButtonStyle, padding: '10px 18px', fontSize: 14 }}>
+              🗺 Open Map
+            </button>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function isSimpleChoiceEmpty(kind: string, acts: WotrAction[], hasDone: boolean): boolean {
+  if (acts.length > 0 || hasDone) return false;
+  return !SIMPLE_PENDING_KINDS.has(kind);
+}

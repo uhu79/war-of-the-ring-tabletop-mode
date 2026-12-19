@@ -3,6 +3,7 @@ import json
 import pickle
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,14 +36,26 @@ MODE_REVIEW = "review"
 STREAM_ADDRESS = ("127.0.0.1", 8766)
 STREAM_FPS = 18
 
+_beep_lock = threading.Lock()
 
-def play_ping(freq=1200, duration=120):
-    def _beep():
+
+def _play_beep(freq, duration):
+    with _beep_lock:
         try:
             winsound.Beep(freq, duration)
         except Exception:
             pass
-    threading.Thread(target=_beep, daemon=True).start()
+
+
+def play_ping(freq=1200, duration=200):
+    thread = threading.Thread(target=_play_beep, args=(freq, duration), daemon=True)
+    thread.start()
+    return thread
+
+
+def play_error_ping(capture_beep):
+    capture_beep.join()
+    play_ping(220, 450)
 
 
 def load_id_map():
@@ -51,6 +64,28 @@ def load_id_map():
         raise RuntimeError(f"Missing {ID_MAP_PATH}. Run build_id_map.py first.")
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def response_error(response_body):
+    try:
+        body = json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        text = response_body.decode("utf-8", errors="replace").strip()
+        lowered = text.casefold()
+        return text if any(token in lowered for token in ("wrong", "deck", "duplicate", "error")) else None
+
+    if not isinstance(body, dict):
+        return None
+    if body.get("error"):
+        return str(body["error"])
+    if body.get("ok") is False or body.get("accepted") is False:
+        return "rejected"
+    if body.get("ignored") is True:
+        return "wrong_deck"
+    warning = body.get("warning")
+    if warning and any(token in str(warning).casefold() for token in ("wrong", "deck")):
+        return str(warning)
+    return None
 
 
 def post_json(url, payload_dict):
@@ -62,10 +97,20 @@ def post_json(url, payload_dict):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=1):
-            pass
+        with urllib.request.urlopen(req, timeout=1) as response:
+            body = response.read()
+            error = response_error(body)
+            if response.status >= 400 or error:
+                return False, error or f"HTTP {response.status}"
+            return True, None
+    except urllib.error.HTTPError as error:
+        detail = response_error(error.read())
+        detail = detail or f"HTTP {error.code}"
+        print(f"PUSH REJECTED ({url}): {detail}")
+        return False, detail
     except Exception as e:
         print(f"PUSH FAILED ({url}): {e}")
+        return False, str(e)
 
 
 def fetch_prompt():
@@ -96,17 +141,32 @@ def append_event(event):
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def emit_scan(mode, card_id, card_name, score, id_map, ai_draw_count):
-    if mode == MODE_REVIEW:
-        post_json(REVIEW_API, {"id": card_id, "score": int(score)})
-        print(f"[REVIEW] Locked #{card_id} {card_name} (inliers: {score})")
-        play_ping(1200, 120)
+def emit_scan(mode, card_id, card_name, score, id_map, ai_draw_count, used_card_ids):
+    mapped = id_map.get(str(card_id))
+    scanner_id = str(card_id)
+    capture_freq, capture_duration = (1200, 200) if mode == MODE_REVIEW else (
+        (880, 200) if mode == MODE_AI_DRAW else (1000, 200)
+    )
+    capture_beep = play_ping(capture_freq, capture_duration)
+
+    if scanner_id in used_card_ids:
+        print("Scan rejected: this card was already used.")
+        play_error_ping(capture_beep)
         return ai_draw_count
 
-    mapped = id_map.get(str(card_id))
+    if mode == MODE_REVIEW:
+        ok, error = post_json(REVIEW_API, {"id": card_id, "score": int(score)})
+        if not ok:
+            print(f"REVIEW REJECTED: {error}")
+            play_error_ping(capture_beep)
+            return ai_draw_count
+        used_card_ids.add(scanner_id)
+        print(f"[REVIEW] Locked #{card_id} {card_name} (inliers: {score})")
+        return ai_draw_count
+
     if not mapped:
         print(f"[{mode.upper()}] WARNING: Card #{card_id} missing from id_map.json")
-        play_ping(500, 200)
+        play_error_ping(capture_beep)
         return ai_draw_count
 
     event = {
@@ -118,17 +178,21 @@ def emit_scan(mode, card_id, card_name, score, id_map, ai_draw_count):
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
+    ok, error = post_json(ENGINE_API, event)
+    if not ok:
+        print("Scan rejected by bridge." if mode == MODE_AI_DRAW else f"Scan rejected by bridge: {error}")
+        play_error_ping(capture_beep)
+        return ai_draw_count
+
     append_event(event)
-    post_json(ENGINE_API, event)
+    used_card_ids.add(scanner_id)
 
     if mode == MODE_AI_DRAW:
         ai_draw_count += 1
         # Blind log: never print card name or IDs in ai_draw mode
         print(f"[AI DRAW] Recorded draw #{ai_draw_count} ({mapped['engine_kind']})")
-        play_ping(1400, 90)
     else:
         print(f"[PUBLIC PLAY] #{card_id} {card_name} -> {mapped['engine_id']} (inliers: {score})")
-        play_ping(1000, 140)
 
     return ai_draw_count
 
@@ -184,7 +248,7 @@ def create_stream_handler(frame_state, frame_condition, stop_event):
                     )
                     self.wfile.flush()
                     last_sent = time.monotonic()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
                 self.close_connection = True
@@ -223,6 +287,7 @@ def main():
 
     mode = MODE_AI_DRAW
     ai_draw_count = 0
+    used_card_ids: set[str] = set()
     streak_id = None
     streak_count = 0
     empty_frames = 0
@@ -255,7 +320,7 @@ def main():
         print(f"  MJPEG stream: http://{STREAM_ADDRESS[0]}:{STREAM_ADDRESS[1]}/stream")
         print("  Auto-follows bridge prompts from GET /api/prompt when active.")
         print("  [1] ai_draw (blind)   [2] public_play (open)   [3] review")
-        print("  [r] reset last locked card   [q] quit")
+        print("  [r] start a new scan session   [q] quit")
         if args.headless:
             print("  Headless mode: press Ctrl+C to quit; keyboard controls are disabled.")
 
@@ -335,6 +400,7 @@ def main():
                             best_inliers,
                             id_map,
                             ai_draw_count,
+                            used_card_ids,
                         )
                         last_pushed_id = best_card["id"]
             else:
@@ -395,7 +461,13 @@ def main():
                 if key == ord("q"):
                     break
                 elif key == ord("r"):
+                    used_card_ids.clear()
                     last_pushed_id = None
+                    streak_id = None
+                    streak_count = 0
+                    empty_frames = 0
+                    ai_draw_count = 0
+                    print("New scan session: cleared previously used card IDs.")
                 elif key == ord("1"):
                     mode = MODE_AI_DRAW
                     last_pushed_id = None

@@ -41,7 +41,7 @@ import { dieOptions, describeAction, isCardRecruitTarget, isCardArmyMoveTarget, 
 import { moveBlockReason, musterBlockReason, cardRouteNextSteps, regionHops, companionLandingActivates, unitCount, STACKING_LIMIT } from '../engine/armies';
 import { basicMoveHintsApply } from './blockHints';
 import { panelShowsAction, isSpatial, isCardCompanionMove } from './panelFilter';
-import { TabletopPanel } from '../tabletop/TabletopPanel';
+import { TabletopKioskOverlay } from '../tabletop/TabletopKioskOverlay';
 import { movableCharsAt, characterDestinations, characterMoveBlockReason, companionGroupLeader, companionGroupDestinations, companionGroupBlockReason, CARD_COMPANION_MOVE_OPTS } from '../engine/charMove';
 import { CompanionPicker } from './CompanionPicker';
 import { separationActivates, separationBlockReason, revealMoveBlockReason } from '../engine/fellowship';
@@ -1765,7 +1765,18 @@ export function PlayPage({ client, onExit }: { client: GameClientApi; onExit?: (
           </div>
         </div>
       )}
-      <TabletopPanel aiSide={client.aiSide ?? null} onResyncOpeningHand={resyncOpeningHand} />
+      <TabletopKioskOverlay
+        aiSide={client.aiSide ?? null}
+        onResyncOpeningHand={resyncOpeningHand}
+        view={g.view}
+        you={g.you === 'fp' || g.you === 'shadow' ? g.you : null}
+        yourTurn={g.yourTurn}
+        gameOver={g.gameOver}
+        legalActions={g.legalActions}
+        busy={busy}
+        errorMsg={errorMsg}
+        onAction={(a) => { markRollSeen(); onDecisionAction(a); }}
+      />
     </div>
   );
 }

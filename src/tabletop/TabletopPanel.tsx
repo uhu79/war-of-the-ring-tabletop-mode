@@ -66,6 +66,8 @@ export function TabletopPanel({ aiSide = null, onResyncOpeningHand }: {
   const [error, setError] = useState('');
   const [openingStatus, setOpeningStatus] = useState('');
   const [openingHandSynced, setOpeningHandSynced] = useState(false);
+  const [previewRetryCount, setPreviewRetryCount] = useState(0);
+  const [previewReconnecting, setPreviewReconnecting] = useState(false);
   const [wizardRunning, setWizardRunning] = useState(false);
   const [recoverWizardTurn, setRecoverWizardTurn] = useState<number | null>(null);
   const [midDrawPrompt, setMidDrawPrompt] = useState<{ id: string; isAi: boolean } | null>(null);
@@ -95,6 +97,18 @@ export function TabletopPanel({ aiSide = null, onResyncOpeningHand }: {
     if (activePrompt?.kind === 'roll_action_dice') setActionRollEntry([]);
     if (activePrompt?.kind === 'roll_combat_dice') setCombatRollEntry('');
   }, [activePrompt?.id]);
+
+  useEffect(() => {
+    setPreviewRetryCount(0);
+    setPreviewReconnecting(false);
+  }, [activePrompt?.id]);
+  useEffect(() => {
+    if (!previewReconnecting || activePrompt?.kind !== 'scan_card') return;
+    const retryTimer = window.setTimeout(() => {
+      setPreviewRetryCount((count) => count + 1);
+    }, 1000);
+    return () => window.clearTimeout(retryTimer);
+  }, [activePrompt?.id, activePrompt?.kind, previewReconnecting, previewRetryCount]);
 
   useEffect(() => {
     setTabletopBridgeAiSide(aiSide);
@@ -238,11 +252,20 @@ export function TabletopPanel({ aiSide = null, onResyncOpeningHand }: {
             <div role="status" style={{ marginTop: 9, padding: 8, background: '#39301d', border: '1px solid #90753c', borderRadius: 5 }}>
               <div style={{ fontWeight: 700 }}>{activePrompt.step ? `Step ${activePrompt.step}: ` : ''}{activePrompt.label}</div>
               {promptQueueCount > 0 && <div style={{ marginTop: 4, color: '#cbbf9a' }}>+{promptQueueCount} more queued</div>}
-              <img
-                src={`http://127.0.0.1:8766/stream?t=${activePrompt.id}`}
-                alt="Card scanner feed"
-                style={{ display: 'block', width: '100%', marginTop: 8, borderRadius: 4, border: '1px solid #5a4a2a', background: '#000' }}
-              />
+              <div style={{ marginTop: 8, minHeight: previewReconnecting ? 120 : undefined, border: '1px solid #5a4a2a', borderRadius: 4, background: '#000', overflow: 'hidden' }}>
+                <img
+                  src={`http://127.0.0.1:8766/stream?t=${activePrompt.id}&retry=${previewRetryCount}`}
+                  alt="Card scanner feed"
+                  onError={() => setPreviewReconnecting(true)}
+                  onLoad={() => setPreviewReconnecting(false)}
+                  style={{ display: previewReconnecting ? 'none' : 'block', width: '100%' }}
+                />
+                {previewReconnecting && (
+                  <div role="status" aria-live="polite" style={{ minHeight: 120, display: 'grid', placeItems: 'center', color: '#cbbf9a' }}>
+                    Reconnecting camera…
+                  </div>
+                )}
+              </div>
               <button onClick={() => {
                 clearPrompts();
                 cancelPendingDrawSwaps();
