@@ -4,5 +4,6 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false
   },
-  "include": ["src", "scripts"]
+  "include": ["src", "scripts"],
+  "types": ["node"]
 }

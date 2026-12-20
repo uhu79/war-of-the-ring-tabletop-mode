@@ -9,6 +9,7 @@ const scans: TabletopScanEvent[] = [];
 const scannedCardIds = new Set<string>();
 let activePrompt: TabletopPrompt | null = null;
 let activeGameId: string | null = null;
+let resetSeq = 0;
 
 class BodyTooLargeError extends Error {}
 
@@ -123,7 +124,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   if (request.method === 'GET' && path === '/api/prompt') {
-    sendJson(response, 200, { prompt: activePrompt });
+    sendJson(response, 200, { prompt: activePrompt, resetSeq });
     return;
   }
   if (request.method === 'POST' && path === '/api/prompt') {
@@ -157,6 +158,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       activeGameId = requestBody.gameId;
       scannedCardIds.clear();
       scans.length = 0;
+      resetSeq += 1;
     }
     const prompt = requestBody.prompt;
     if (prompt !== null && !isTabletopPrompt(prompt)) {
@@ -203,8 +205,21 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     sendJson(response, 202, { ok: true });
     return;
   }
-  if (path === '/api/scan' || path === '/api/scans' || path === '/api/health' || path === '/api/prompt') {
-    response.setHeader('Allow', path === '/api/scan' || path === '/api/prompt' ? 'GET, POST, OPTIONS' : 'GET, OPTIONS');
+  if (request.method === 'POST' && path === '/api/reset') {
+    scannedCardIds.clear();
+    scans.length = 0;
+    resetSeq += 1;
+    sendJson(response, 200, { ok: true, resetSeq });
+    return;
+  }
+  if (path === '/api/scan' || path === '/api/scans' || path === '/api/health' || path === '/api/prompt' || path === '/api/reset') {
+    const allow =
+      path === '/api/scan' || path === '/api/prompt'
+        ? 'GET, POST, OPTIONS'
+        : path === '/api/reset'
+          ? 'POST, OPTIONS'
+          : 'GET, OPTIONS';
+    response.setHeader('Allow', allow);
     sendJson(response, 405, { error: 'Method not allowed' });
     return;
   }

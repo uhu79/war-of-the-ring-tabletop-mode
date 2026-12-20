@@ -10,8 +10,8 @@ import { clearPrompts, getActivePrompt, subscribePrompts } from './prompts';
 
 const SCANS_URL = 'http://127.0.0.1:8765/api/scans';
 const PROMPT_URL = 'http://127.0.0.1:8765/api/prompt';
+const RESET_URL = 'http://127.0.0.1:8765/api/reset';
 const POLL_INTERVAL_MS = 1000;
-const WARNING_DURATION_MS = 4000;
 
 export interface TabletopBridgeSnapshot {
   connected: boolean;
@@ -75,6 +75,19 @@ export function dismissScanWarning(): void {
   if (scanWarning === null) return;
   setScanWarning(null);
   publish();
+}
+
+export async function resetTabletopScanner(): Promise<void> {
+  try {
+    const response = await fetch(RESET_URL, { method: 'POST' });
+    if (!response.ok) throw new Error('Bridge reset failed');
+    setScanWarning(null);
+    connected = true;
+  } catch {
+    if (tabletopOverrideQueue.enabled) connected = false;
+  } finally {
+    publish();
+  }
 }
 
 async function pushActivePrompt(): Promise<void> {

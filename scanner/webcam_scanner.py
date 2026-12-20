@@ -117,17 +117,19 @@ def fetch_prompt():
     try:
         with urllib.request.urlopen(PROMPT_API, timeout=0.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("prompt")
+            return data.get("prompt"), data.get("resetSeq")
     except Exception:
-        return None
+        return None, None
 
 
 def start_prompt_poller(shared_state, lock, stop_event):
     def _poll():
         while not stop_event.is_set():
-            prompt = fetch_prompt()
+            prompt, reset_seq = fetch_prompt()
             with lock:
                 shared_state["prompt"] = prompt
+                if reset_seq is not None:
+                    shared_state["reset_seq"] = reset_seq
             stop_event.wait(PROMPT_POLL_INTERVAL)
 
     t = threading.Thread(target=_poll, daemon=True)
@@ -293,8 +295,9 @@ def main():
     empty_frames = 0
     last_pushed_id = None
     last_prompt_id = None
+    last_reset_seq = None
 
-    shared_state = {"prompt": None}
+    shared_state = {"prompt": None, "reset_seq": None}
     state_lock = threading.Lock()
     stop_event = threading.Event()
     start_prompt_poller(shared_state, state_lock, stop_event)
@@ -331,6 +334,21 @@ def main():
 
             with state_lock:
                 prompt = shared_state["prompt"]
+                reset_seq = shared_state["reset_seq"]
+
+            if reset_seq is not None:
+                if last_reset_seq is None:
+                    last_reset_seq = reset_seq
+                elif reset_seq != last_reset_seq:
+                    last_reset_seq = reset_seq
+                    used_card_ids.clear()
+                    last_pushed_id = None
+                    streak_id = None
+                    streak_count = 0
+                    empty_frames = 0
+                    ai_draw_count = 0
+                    last_prompt_id = None
+                    print(f"Bridge reset (seq {reset_seq}): cleared previously used card IDs.")
 
             prompt_text = ""
             if isinstance(prompt, dict) and prompt.get("kind") == "scan_card":

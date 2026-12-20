@@ -21,6 +21,7 @@ import { isCardCompanionMove, isSpatial } from '../play/panelFilter';
 import {
   getTabletopBridgeSnapshot,
   refreshTabletopBridgeSnapshot,
+  resetTabletopScanner,
   setTabletopBridgeAiSide,
   setTabletopModeEnabled,
   subscribeTabletopBridge,
@@ -252,6 +253,8 @@ export function TabletopKioskOverlay({
   const [error, setError] = useState('');
   const [openingStatus, setOpeningStatus] = useState('');
   const [openingHandSynced, setOpeningHandSynced] = useState(false);
+  const [showOpeningIntro, setShowOpeningIntro] = useState(false);
+  const [openingIntroDismissed, setOpeningIntroDismissed] = useState(false);
   const [previewRetryCount, setPreviewRetryCount] = useState(0);
   const [previewReconnecting, setPreviewReconnecting] = useState(false);
   const [wizardRunning, setWizardRunning] = useState(false);
@@ -307,6 +310,23 @@ export function TabletopKioskOverlay({
     }, 1000);
     return () => window.clearTimeout(retryTimer);
   }, [activePrompt?.id, activePrompt?.kind, previewReconnecting, previewRetryCount]);
+
+  useEffect(() => {
+    if (!snapshot.enabled || activePrompt?.kind !== 'scan_card') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
+      if (event.key.toLowerCase() === 'r') {
+        event.preventDefault();
+        void resetTabletopScanner();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [snapshot.enabled, activePrompt?.kind]);
 
   useEffect(() => {
     setTabletopBridgeAiSide(aiSide);
@@ -375,11 +395,9 @@ export function TabletopKioskOverlay({
   useEffect(() => {
     if (!snapshot.enabled || !aiSide || !onResyncOpeningHand || openingHandSynced || wizardRunning || activePrompt !== null) return;
     if (view?.turn !== 1) return;
-    setOpeningStatus('');
-    clearPrompts();
-    setPromptQueue(buildOpeningHandPrompts(aiSide));
-    setWizardRunning(true);
-  }, [snapshot.enabled, aiSide, onResyncOpeningHand, openingHandSynced, wizardRunning, activePrompt, view?.turn]);
+    if (openingIntroDismissed || showOpeningIntro) return;
+    setShowOpeningIntro(true);
+  }, [snapshot.enabled, aiSide, onResyncOpeningHand, openingHandSynced, wizardRunning, activePrompt, view?.turn, openingIntroDismissed, showOpeningIntro]);
 
   // Reset Mode B transient states when turn/phase/choice changes
   const prevStateSig = useRef<string>('');
@@ -531,6 +549,100 @@ export function TabletopKioskOverlay({
         <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: '#827d73' }} />
         <span>Tabletop</span>
       </button>
+    );
+  }
+
+  // Opening Hand Intro Confirmation
+  if (showOpeningIntro) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Tabletop Truth Gate"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 150,
+          background: '#0d0a07',
+          color: '#f0e9d8',
+          fontFamily: 'system-ui',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 20,
+          overflowY: 'auto',
+        }}
+      >
+        <div style={{
+          position: 'fixed',
+          top: 12,
+          right: 16,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          fontSize: 12,
+          color: '#cbbf9a',
+        }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: bridgeDot }} />
+            Bridge {snapshot.connected ? 'connected' : 'disconnected'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setTabletopModeEnabled(false, aiSide)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11, opacity: 0.8 }}
+          >
+            Exit Tabletop
+          </button>
+        </div>
+
+        <div style={{
+          width: '100%',
+          maxWidth: 540,
+          background: '#1c1710',
+          border: '2px solid #90753c',
+          borderRadius: 14,
+          padding: 22,
+          boxShadow: '0 16px 48px #000c',
+        }}>
+          <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+            New Game — Turn 1
+          </div>
+          <div style={{ fontSize: 14, color: '#cbbf9a', marginBottom: 16, lineHeight: 1.4 }}>
+            Ready to draw and scan the opening Event cards.
+          </div>
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOpeningIntro(false);
+                setOpeningIntroDismissed(true);
+                setOpeningStatus('Opening hand wizard canceled');
+              }}
+              style={buttonStyle}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOpeningIntro(false);
+                setOpeningIntroDismissed(true);
+                if (aiSide) {
+                  setOpeningStatus('');
+                  clearPrompts();
+                  setPromptQueue(buildOpeningHandPrompts(aiSide));
+                  setWizardRunning(true);
+                }
+              }}
+              style={primaryButtonStyle}
+            >
+              Start
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -698,7 +810,14 @@ export function TabletopKioskOverlay({
                   </button>
                 </div>
               )}
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => { void resetTabletopScanner(); }}
+                  style={buttonStyle}
+                >
+                  Reset Cam (R)
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -991,6 +1110,8 @@ export function TabletopKioskOverlay({
               disabled={!aiSide || !onResyncOpeningHand || wizardRunning}
               onClick={() => {
                 if (!aiSide) return;
+                setShowOpeningIntro(false);
+                setOpeningIntroDismissed(true);
                 setOpeningStatus('');
                 clearPrompts();
                 setPromptQueue(buildOpeningHandPrompts(aiSide));
