@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { WotrAction } from '../adapter/wotrAction';
 import { EVENT_BY_ID, nationName } from '../engine/data';
-import type { DieFace, GameState, Side } from '../engine/types';
+import type { Deck, DieFace, GameState, Side } from '../engine/types';
 import { DieTag } from '../play/ActionPanel';
 import {
   combatTitle,
@@ -15,6 +15,7 @@ import {
   trivialDie,
 } from '../play/actionText';
 import { charName } from '../play/charInfo';
+import { backId, useCardArt } from '../play/artCache';
 import { FACE } from '../play/DiceTray';
 import { aFace, cardName, faceName, inNationOrder, phaseLabel, regionName } from '../play/names';
 import { isCardCompanionMove, isSpatial } from '../play/panelFilter';
@@ -355,7 +356,6 @@ export function TabletopKioskOverlay({
   const [mordorHeld, setMordorHeld] = useState<WotrAction | null>(null);
   const [skipPicking, setSkipPicking] = useState(false);
   const [ringFrom, setRingFrom] = useState<DieFace | null>(null);
-  const [eventsExpanded, setEventsExpanded] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [lastHeard, setLastHeard] = useState<string | null>(null);
   const modeBVoiceRef = useRef<((transcript: string) => boolean) | null>(null);
@@ -1271,7 +1271,7 @@ export function TabletopKioskOverlay({
 
         <div style={{
           width: '100%',
-          maxWidth: 540,
+          maxWidth: activePrompt.kind === 'scan_card' ? 620 : 540,
           background: '#1c1710',
           border: '2px solid #90753c',
           borderRadius: 14,
@@ -1281,7 +1281,7 @@ export function TabletopKioskOverlay({
           {activePrompt.kind === 'ai_played_slot' && (
             <div role="alert">
               <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
-                AI Card Play Confirmation
+                AI Hand Slot Confirmation
                 {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
               </div>
               <div style={{ fontSize: 18, fontWeight: 800, color: '#ffe4a8', marginBottom: 14, lineHeight: 1.35 }}>
@@ -1336,24 +1336,36 @@ export function TabletopKioskOverlay({
                 {activePrompt.label}
               </div>
               <div style={{
-                minHeight: 240,
-                border: '1px solid #5a4a2a',
-                borderRadius: 8,
-                background: '#000',
-                overflow: 'hidden',
-                display: 'grid',
-                placeItems: 'center',
+                display: 'flex',
+                gap: 14,
+                alignItems: 'stretch',
               }}>
-                <img
-                  src={previewUrl ?? undefined}
-                  alt="Card scanner feed"
-                  style={{ display: previewUrl ? 'block' : 'none', width: '100%', objectFit: 'contain' }}
+                <div style={{
+                  flex: '1 1 0',
+                  minWidth: 0,
+                  minHeight: 240,
+                  border: '1px solid #5a4a2a',
+                  borderRadius: 8,
+                  background: '#000',
+                  overflow: 'hidden',
+                  display: 'grid',
+                  placeItems: 'center',
+                }}>
+                  <img
+                    src={previewUrl ?? undefined}
+                    alt="Card scanner feed"
+                    style={{ display: previewUrl ? 'block' : 'none', width: '100%', height: '100%', maxHeight: 280, objectFit: 'contain' }}
+                  />
+                  {!previewUrl && (
+                    <div role="status" aria-live="polite" style={{ minHeight: 240, display: 'grid', placeItems: 'center', color: '#cbbf9a', fontSize: 14, padding: 12, textAlign: 'center' }}>
+                      {previewError || 'Waiting for camera…'}
+                    </div>
+                  )}
+                </div>
+                <ScanCardBackPreview
+                  side={activePrompt.side}
+                  deck={activePrompt.deck}
                 />
-                {!previewUrl && (
-                  <div role="status" aria-live="polite" style={{ minHeight: 240, display: 'grid', placeItems: 'center', color: '#cbbf9a', fontSize: 14 }}>
-                    {previewError || 'Waiting for camera…'}
-                  </div>
-                )}
               </div>
               {previewUrl && previewError && (
                 <div role="status" aria-live="polite" style={{ marginTop: 6, color: '#cbbf9a', fontSize: 12 }}>
@@ -2041,7 +2053,6 @@ export function TabletopKioskOverlay({
           mordorHeld={mordorHeld}
           skipPicking={skipPicking}
           ringFrom={ringFrom}
-          eventsExpanded={eventsExpanded}
           onSelectDie={(face) => {
             setPendingDiePick(null);
             setSkipPicking(false);
@@ -2052,7 +2063,6 @@ export function TabletopKioskOverlay({
           onSetMordorHeld={setMordorHeld}
           onToggleSkipPicking={() => setSkipPicking((v) => !v)}
           onSetRingFrom={setRingFrom}
-          onToggleEvents={() => setEventsExpanded((v) => !v)}
           onOpenMap={() => setMapOpen(true)}
           onVoiceHandler={handleModeBVoiceRegistration}
           buttonStyle={buttonStyle}
@@ -2076,14 +2086,12 @@ function ModeBOverlay({
   mordorHeld,
   skipPicking,
   ringFrom,
-  eventsExpanded,
   onSelectDie,
   onSubmit,
   onCancelDiePick,
   onSetMordorHeld,
   onToggleSkipPicking,
   onSetRingFrom,
-  onToggleEvents,
   onOpenMap,
   onVoiceHandler,
   buttonStyle,
@@ -2101,14 +2109,12 @@ function ModeBOverlay({
   mordorHeld: WotrAction | null;
   skipPicking: boolean;
   ringFrom: DieFace | null;
-  eventsExpanded: boolean;
   onSelectDie: (face: DieFace | null) => void;
   onSubmit: (a: WotrAction) => void;
   onCancelDiePick: () => void;
   onSetMordorHeld: (a: WotrAction | null) => void;
   onToggleSkipPicking: () => void;
   onSetRingFrom: (face: DieFace | null) => void;
-  onToggleEvents: () => void;
   onOpenMap: () => void;
   onVoiceHandler?: (handler: ((transcript: string) => boolean) | null) => void;
   buttonStyle: React.CSSProperties;
@@ -2470,15 +2476,8 @@ function ModeBOverlay({
           }
         }
 
-        // Event toggle & cards in hand
+        // Event cards in hand
         if (playEventActs.length > 0) {
-          phaseCommands.push({
-            candidate: {
-              id: 'action-toggle-events',
-              phrases: ['events', 'play event', 'show events', 'event cards'],
-            },
-            run: () => onToggleEvents(),
-          });
           const eventCards = playEventActs.map((a) => ({
             id: a.cardId,
             name: EVENT_BY_ID[a.cardId]?.name ?? cardName(a.cardId),
@@ -2964,37 +2963,31 @@ function ModeBOverlay({
               </div>
             )}
 
-            {/* Play Event Card from Hand */}
+            {/* Event Cards in Hand */}
             {playEventActs.length > 0 && (
               <div style={{ borderTop: '1px solid #332a1c', paddingTop: 10 }}>
-                <button
-                  type="button"
-                  onClick={onToggleEvents}
-                  style={{ background: 'none', border: 0, padding: 0, color: '#cbbf9a', cursor: 'pointer', fontSize: 12, fontWeight: 600 }}
-                >
-                  {eventsExpanded ? `▾ Event Cards in Hand (${playEventActs.length})` : `▸ Play Event Card from Hand (${playEventActs.length})`}
-                </button>
-                {eventsExpanded && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-                    {playEventActs.map((action) => {
-                      const opts = dieOptions(action, view, me);
-                      const displayDie = activeDie ?? trivialDie(opts, action.kind) ?? (opts.length === 1 ? opts[0] : null);
-                      const title = EVENT_BY_ID[action.cardId]?.name ?? cardName(action.cardId);
-                      return (
-                        <button
-                          key={action.cardId}
-                          type="button"
-                          disabled={busy}
-                          onClick={() => onSubmit(action)}
-                          style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 7 }}
-                        >
-                          {displayDie && <DieTag face={displayDie} />}
-                          <span>{title}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                <div style={{ color: '#cbbf9a', fontSize: 12, fontWeight: 600 }}>
+                  Event Cards in Hand ({playEventActs.length})
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                  {playEventActs.map((action) => {
+                    const opts = dieOptions(action, view, me);
+                    const displayDie = activeDie ?? trivialDie(opts, action.kind) ?? (opts.length === 1 ? opts[0] : null);
+                    const title = EVENT_BY_ID[action.cardId]?.name ?? cardName(action.cardId);
+                    return (
+                      <button
+                        key={action.cardId}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onSubmit(action)}
+                        style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 7 }}
+                      >
+                        {displayDie && <DieTag face={displayDie} />}
+                        <span>{title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
@@ -3073,4 +3066,89 @@ function ModeBOverlay({
 function isSimpleChoiceEmpty(kind: string, acts: WotrAction[], hasDone: boolean): boolean {
   if (acts.length > 0 || hasDone) return false;
   return !SIMPLE_PENDING_KINDS.has(kind);
+}
+
+function ScanCardBackPreview({ side, deck }: { side: Side | string; deck: Deck | string }) {
+  const normalizedSide: 'fp' | 'shadow' = side === 'shadow' ? 'shadow' : 'fp';
+  const deckLabel = String(deck).toLowerCase() === 'character' ? 'Character' : 'Strategy';
+  const artUrl = useCardArt(backId(normalizedSide, deckLabel));
+  const sideName = normalizedSide === 'fp' ? 'Free Peoples' : 'Shadow';
+  const sideBg = normalizedSide === 'shadow' ? '#4a1c1c' : '#1b3350';
+  const deckBg = deckLabel === 'Character' ? FACE.character.bg : FACE.armyMuster.bg;
+
+  return (
+    <div
+      style={{
+        width: 160,
+        minHeight: 240,
+        flexShrink: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        borderRadius: 8,
+        overflow: 'hidden',
+        border: '1px solid #5a4a2a',
+        background: '#120f0b',
+        boxSizing: 'border-box',
+      }}
+      title={`${sideName} ${deckLabel} Event Card Back`}
+    >
+      {artUrl ? (
+        <img
+          src={artUrl}
+          alt={`${sideName} ${deckLabel} Card Back`}
+          style={{
+            width: '100%',
+            height: '100%',
+            maxHeight: 280,
+            objectFit: 'contain',
+            borderRadius: 7,
+            userSelect: 'none',
+          }}
+        />
+      ) : (
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            minHeight: 240,
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: 12,
+            padding: 14,
+            boxSizing: 'border-box',
+            background: `repeating-linear-gradient(45deg, ${sideBg}, ${sideBg} 8px, rgba(0,0,0,0.3) 8px, rgba(0,0,0,0.3) 16px)`,
+            border: '2px solid #c9a24a66',
+            borderRadius: 7,
+            userSelect: 'none',
+          }}
+        >
+          <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', fontWeight: 700, textAlign: 'center' }}>
+            {sideName}
+          </div>
+          <div
+            style={{
+              fontSize: 13,
+              fontWeight: 800,
+              color: '#fff',
+              background: deckBg,
+              borderRadius: 4,
+              padding: '4px 10px',
+              boxShadow: '0 2px 4px rgba(0,0,0,0.5)',
+              textAlign: 'center',
+              letterSpacing: 0.5,
+            }}
+          >
+            {deckLabel}
+          </div>
+          <div style={{ fontSize: 10, color: '#cbbf9a', fontStyle: 'italic', textAlign: 'center' }}>
+            Event Card Back
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }

@@ -355,7 +355,7 @@ def main():
                 if pid != last_prompt_id:
                     last_prompt_id = pid
                     mode = target_mode
-                    last_pushed_id = None
+                    # Keep the last card locked until it leaves view; prompts can advance first.
                     streak_id = None
                     streak_count = 0
                     empty_frames = 0

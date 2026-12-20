@@ -135,11 +135,11 @@ During opening hand setup, turn recovery draws (Turn 2+), or mid-turn event draw
 - **Reset Cam (R)**: Pressing <kbd>R</kbd> or clicking **Reset Cam (R)** calls `/api/reset`, which increments `resetSeq` and clears used card IDs in both the bridge and scanner.
 - **Blind AI Draws**: Scans for AI cards route IDs directly into the AI's private hand slots. Card names and art remain hidden from the human player.
 
-### AI Card Play Callouts (`ai_played_slot`)
+### AI Hand Slot Callouts (`ai_played_slot`)
 
-When the AI chooses to play an Event card from hand:
+When the AI plays or discards an Event card from hand:
 - The kiosk pauses and displays a prompt:
-  > *"AI played Slot #X (X from left) — &lt;Card Name&gt;. Pull it from the AI's hand and slide remaining cards left."*
+  > *"AI played Slot #X (X from left) — &lt;Card Name&gt;."* or *"AI discarded Slot #X (X from left) — &lt;Card Name&gt;."*
 - Options:
   - **Matches** (voice `"matches"` / `"yes"` / `"correct"`): Confirms the correct card was retrieved.
   - **Wrong Card — Fix** (voice `"wrong"` / `"wrong card"` / `"fix"`): Opens an immediate scan prompt to scan the card actually pulled from Slot #X, automatically swapping it.

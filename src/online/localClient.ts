@@ -257,7 +257,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     return missing;
   };
 
-  const commitAppliedAction = (beforeState: GameState, afterState: GameState): void => {
+  const commitAppliedAction = (beforeState: GameState, afterState: GameState, action: WotrAction): void => {
     const previousTurn = beforeState.turn;
     const previousLogSeq = beforeState.log[beforeState.log.length - 1]?.seq ?? 0;
     const handsBefore = {
@@ -269,7 +269,12 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     if (aiSide && tabletopOverrideQueue.enabled) {
       for (const cardId of beforeState.cards[aiSide].hand) {
         if (!state.cards[aiSide].hand.includes(cardId)) {
-          enqueueAiPlayedSlot(aiSide, cardId, beforeState.cards[aiSide].hand);
+          enqueueAiPlayedSlot(
+            aiSide,
+            cardId,
+            beforeState.cards[aiSide].hand,
+            action.kind === 'discardCard' ? 'discarded' : 'played',
+          );
         }
       }
     }
@@ -339,7 +344,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     }
 
     const afterState = wotrAdapter.applyAction(clone(beforeState), action, actor);
-    commitAppliedAction(beforeState, afterState);
+    commitAppliedAction(beforeState, afterState, action);
     return true;
   };
 
@@ -394,7 +399,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       throw error;
     }
     pendingCombatReplay = null;
-    commitAppliedAction(pending.beforeState, afterState);
+    commitAppliedAction(pending.beforeState, afterState, pending.action);
     if (aiSide && pending.actor === human) oppLogSeq = tailSeq();
     if (aiSide && resultMarks(state) !== pending.marksBefore
       && wotrAdapter.currentActor(state) === aiSide) aiHeld = true;

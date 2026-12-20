@@ -164,6 +164,7 @@ export function buildAiPlayedSlotPrompt(
   cardId: string,
   cardName: string,
   deck: Deck,
+  verb: 'played' | 'discarded' = 'played',
 ): TabletopPrompt {
   return {
     id: `ai-played-slot-${++aiPlayedSlotSeq}-${slotIndex}-${cardId}`,
@@ -173,7 +174,7 @@ export function buildAiPlayedSlotPrompt(
     cardId,
     cardName,
     deck,
-    label: `AI played Slot #${slotIndex + 1} (${slotIndex + 1} from left) — ${cardName}. Pull it from the AI's hand and slide remaining cards left.`,
+    label: `AI ${verb} Slot #${slotIndex + 1} (${slotIndex + 1} from left) — ${cardName}. Pull it from the AI's hand and slide remaining cards left.`,
   };
 }
 

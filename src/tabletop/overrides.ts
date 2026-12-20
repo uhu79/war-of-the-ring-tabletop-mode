@@ -160,6 +160,7 @@ export function enqueueAiPlayedSlot(
   side: Side,
   cardId: string,
   handBefore?: readonly string[],
+  verb: 'played' | 'discarded' = 'played',
 ): boolean {
   if (!tabletopOverrideQueue.enabled) return false;
   const card = EVENT_BY_ID[cardId];
@@ -178,6 +179,7 @@ export function enqueueAiPlayedSlot(
     cardId,
     card.name,
     deck,
+    verb,
   ));
   return true;
 }
