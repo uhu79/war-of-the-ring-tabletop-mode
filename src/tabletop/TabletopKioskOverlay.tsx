@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { WotrAction } from '../adapter/wotrAction';
-import { EVENT_BY_ID } from '../engine/data';
+import { EVENT_BY_ID, nationName } from '../engine/data';
 import type { DieFace, GameState, Side } from '../engine/types';
 import { DieTag } from '../play/ActionPanel';
 import {
@@ -41,6 +41,14 @@ import {
   setPhysicalDiceConfig as savePhysicalDiceConfig,
   type OpeningHandResyncResult,
 } from './overrides';
+import { useTabletopVoice } from './useTabletopVoice';
+import { parseActionDiceTokens, parseCombatDiceTokens } from './parseVoiceDice';
+import {
+  buildCardVoiceCandidates,
+  matchVoiceCommand,
+  normalizeVoiceText,
+  type VoiceCommandCandidate,
+} from './parseVoiceCommand';
 import {
   advancePrompt,
   buildOpeningHandPrompts,
@@ -54,6 +62,37 @@ import {
 } from './prompts';
 
 const ACTION_FACES: DieFace[] = ['character', 'army', 'muster', 'event', 'armyMuster', 'will', 'eye'];
+
+const VOICE_CONFIRM_PHRASES = new Set([
+  'ok',
+  'okay',
+  'continue',
+  'mark all',
+  'mark all and continue',
+  'dismiss',
+  'close',
+  'done',
+  'confirm',
+]);
+
+function dieFacePhrases(face: DieFace): string[] {
+  switch (face) {
+    case 'character':
+      return ['character', 'characters'];
+    case 'army':
+      return ['army'];
+    case 'muster':
+      return ['muster', 'master', 'mustard'];
+    case 'event':
+      return ['event', 'events'];
+    case 'armyMuster':
+      return ['army muster', 'muster army', 'hybrid', 'double', 'both'];
+    case 'will':
+      return ['will', 'west', 'will of the west'];
+    case 'eye':
+      return ['eye', 'sauron'];
+  }
+}
 
 const DIE_BEARING = new Set<WotrAction['kind']>([
   'moveFellowship', 'hideFellowship', 'separateCompanion', 'companionMuster', 'sarumanMuster',
@@ -282,6 +321,13 @@ export function TabletopKioskOverlay({
   const [skipPicking, setSkipPicking] = useState(false);
   const [ringFrom, setRingFrom] = useState<DieFace | null>(null);
   const [eventsExpanded, setEventsExpanded] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [lastHeard, setLastHeard] = useState<string | null>(null);
+  const modeBVoiceRef = useRef<((transcript: string) => boolean) | null>(null);
+
+  const handleModeBVoiceRegistration = useCallback((handler: ((transcript: string) => boolean) | null) => {
+    modeBVoiceRef.current = handler;
+  }, []);
 
   const me: Side = you ?? 'fp';
   const recoverTurnMatch = activePrompt?.kind === 'scan_card'
@@ -292,11 +338,308 @@ export function TabletopKioskOverlay({
     ? activePrompt.id
     : null;
 
+  // Drop stale die selection if no longer in pool
+  const activeDie = selectedDie && view && (view.dice[me] ?? []).includes(selectedDie) ? selectedDie : null;
+
+  const playEventActs = useMemo(() => {
+    if (!view) return [];
+    const ordered = inNationOrder(legalActions);
+    const filtered = !activeDie ? ordered : ordered.filter((a) => dieAllowsAction(a, view, me, activeDie));
+    const seen = new Set<string>();
+    const out: Extract<WotrAction, { kind: 'playEvent' }>[] = [];
+    for (const a of filtered) {
+      if (a.kind !== 'playEvent' || seen.has(a.cardId)) continue;
+      seen.add(a.cardId);
+      out.push(a);
+    }
+    return out;
+  }, [legalActions, activeDie, view, me]);
+
+  const submitModeBAction = (action: WotrAction) => {
+    if (busy) return;
+    if (action.kind === 'advanceHoldBack' && !action.back) {
+      setMapOpen(true);
+      onAction(action);
+      return;
+    }
+    if ((action.kind === 'advanceChoice' || action.kind === 'relieveAdvance' || action.kind === 'besiegerAdvance') && action.advance && !action.move) {
+      setMapOpen(true);
+      onAction(action);
+      return;
+    }
+
+    const dieFree = (action.kind === 'playEvent' && view?.pendingChoice?.kind === 'freeCharEvent')
+      || (action.kind === 'moveCharacter' && view?.pendingChoice?.kind === 'charMove2');
+    if (!dieFree && DIE_BEARING.has(action.kind) && !(action as { die?: DieFace }).die && view && you) {
+      if (activeDie) {
+        onAction({ ...action, die: activeDie } as WotrAction);
+        setSelectedDie(null);
+        return;
+      }
+      const opts = dieOptions(action, view, you);
+      const easy = trivialDie(opts, action.kind);
+      if (easy) {
+        onAction({ ...action, die: easy } as WotrAction);
+        return;
+      }
+      if (opts.length > 1) {
+        setPendingDiePick(action);
+        setMapOpen(false);
+        return;
+      }
+    }
+    onAction(action);
+    setSelectedDie(null);
+  };
+
   useEffect(() => {
     if (activePrompt?.kind === 'roll_action_dice') setActionRollEntry([]);
     if (activePrompt?.kind === 'roll_combat_dice') setCombatRollEntry('');
     setError('');
   }, [activePrompt?.id, activePrompt?.kind]);
+
+  const isVoiceActive = snapshot.enabled && voiceEnabled;
+
+  const voice = useTabletopVoice(isVoiceActive, (transcript) => {
+    setLastHeard(transcript);
+
+    if (activePrompt) {
+      if (activePrompt.kind === 'roll_action_dice') {
+        const { faces, command } = parseActionDiceTokens(transcript);
+        if (command === 'clear') {
+          setActionRollEntry([]);
+          return;
+        }
+        if (command === 'undo') {
+          setActionRollEntry((prev) => prev.slice(0, -1));
+          return;
+        }
+        if (faces.length > 0) {
+          const filtered = faces.filter(
+            (face) =>
+              (face !== 'eye' || activePrompt.side === 'shadow') &&
+              !(activePrompt.side === 'shadow' && face === 'will'),
+          );
+          setActionRollEntry((prev) => {
+            const next = [...prev, ...filtered].slice(0, activePrompt.count);
+            if (command === 'submit' && next.length === activePrompt.count) {
+              queue(() => {
+                applyPhysicalActionRoll(activePrompt.id, activePrompt.side, next);
+                advancePrompt();
+              });
+            }
+            return next;
+          });
+          return;
+        }
+        if (command === 'submit' && actionRollEntry.length === activePrompt.count) {
+          queue(() => {
+            applyPhysicalActionRoll(activePrompt.id, activePrompt.side, actionRollEntry);
+            advancePrompt();
+          });
+        }
+        return;
+      }
+
+      if (activePrompt.kind === 'roll_combat_dice') {
+        const { dice, command } = parseCombatDiceTokens(transcript);
+        if (command === 'clear') {
+          setCombatRollEntry('');
+          return;
+        }
+        if (command === 'undo') {
+          setCombatRollEntry((prev) => {
+            const parts = prev.split(',').map((p) => p.trim()).filter(Boolean);
+            return parts.slice(0, -1).join(', ');
+          });
+          return;
+        }
+        if (dice.length > 0) {
+          const existing = combatRollEntry
+            ? combatRollEntry.split(',').map((p) => p.trim()).filter(Boolean)
+            : [];
+          const merged = [...existing, ...dice.map(String)].slice(0, activePrompt.count);
+          const nextValue = merged.join(', ');
+          setCombatRollEntry(nextValue);
+          if (command === 'submit' && merged.length === activePrompt.count) {
+            queue(() => {
+              queueCombatRoll(activePrompt.side, activePrompt.count, merged.map(Number), [], activePrompt.id);
+              advancePrompt();
+            });
+          }
+          return;
+        }
+        if (command === 'submit') {
+          queue(() => {
+            const parsed = parseD6(combatRollEntry);
+            if (parsed.length !== activePrompt.count) {
+              throw new Error(`Enter exactly ${activePrompt.count} die results.`);
+            }
+            queueCombatRoll(activePrompt.side, activePrompt.count, parsed, [], activePrompt.id);
+            advancePrompt();
+          });
+        }
+        return;
+      }
+
+      if (activePrompt.kind === 'ai_played_slot') {
+        const aiSlotCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [
+          {
+            candidate: { id: 'ai-matches', phrases: ['matches', 'yes', 'correct'] },
+            run: () => {
+              consumeAiHandSlot(activePrompt.cardId);
+              advancePrompt();
+              refreshTabletopBridgeSnapshot();
+            },
+          },
+          {
+            candidate: { id: 'ai-wrong', phrases: ['wrong', 'wrong card', 'fix'] },
+            run: () => {
+              consumeAiHandSlot(activePrompt.cardId);
+              replaceActivePrompt({
+                id: `ai-slot-mismatch-${activePrompt.id}`,
+                kind: 'scan_card',
+                side: activePrompt.side,
+                deck: activePrompt.deck,
+                blind: false,
+                label: `Scan the actual physical card pulled from Slot #${activePrompt.slotIndex + 1}`,
+                mismatch: {
+                  playedId: activePrompt.cardId,
+                  playedName: activePrompt.cardName,
+                  deck: activePrompt.deck,
+                },
+              });
+              refreshTabletopBridgeSnapshot();
+            },
+          },
+        ];
+        const matched = matchVoiceCommand(transcript, aiSlotCommands.map((c) => c.candidate));
+        if (matched) {
+          aiSlotCommands.find((c) => c.candidate.id === matched)?.run();
+        }
+        return;
+      }
+
+      if (activePrompt.kind === 'scan_card') {
+        const scanCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [
+          {
+            candidate: { id: 'scan-reset', phrases: ['reset', 'reset cam', 'reset camera'] },
+            run: () => {
+              void resetTabletopScanner();
+            },
+          },
+          {
+            candidate: { id: 'scan-cancel', phrases: ['cancel'] },
+            run: () => {
+              clearPrompts();
+              cancelPendingDrawSwaps();
+              setWizardRunning(false);
+              setRecoverWizardTurn(null);
+              setMidDrawPrompt(null);
+              setOpeningStatus(
+                activePrompt.id.startsWith('mid-turn-draw-')
+                  ? 'Draw scan canceled'
+                  : 'Opening hand wizard canceled',
+              );
+            },
+          },
+        ];
+        if (snapshot.scanWarning) {
+          scanCommands.push({
+            candidate: { id: 'scan-dismiss-warning', phrases: ['ok', 'dismiss'] },
+            run: () => {
+              dismissScanWarning();
+            },
+          });
+        }
+        const matched = matchVoiceCommand(transcript, scanCommands.map((c) => c.candidate));
+        if (matched) {
+          scanCommands.find((c) => c.candidate.id === matched)?.run();
+        }
+        return;
+      }
+
+      return;
+    }
+
+    let matchedCommand = false;
+
+    if (showOpeningIntro) {
+      const introCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [
+        {
+          candidate: { id: 'intro-start', phrases: ['start', 'begin'] },
+          run: () => {
+            setShowOpeningIntro(false);
+            setOpeningIntroDismissed(true);
+            if (aiSide) {
+              setOpeningStatus('');
+              clearPrompts();
+              setPromptQueue(buildOpeningHandPrompts(aiSide));
+              setWizardRunning(true);
+            }
+          },
+        },
+        {
+          candidate: { id: 'intro-cancel', phrases: ['cancel'] },
+          run: () => {
+            setShowOpeningIntro(false);
+            setOpeningIntroDismissed(true);
+            setOpeningStatus('Opening hand wizard canceled');
+          },
+        },
+      ];
+      const matched = matchVoiceCommand(transcript, introCommands.map((c) => c.candidate));
+      if (matched) {
+        introCommands.find((c) => c.candidate.id === matched)?.run();
+        return;
+      }
+    } else {
+      if (view && yourTurn && !gameOver) {
+        const topBarCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [];
+        if (!mapOpen) {
+          topBarCommands.push({
+            candidate: { id: 'topbar-open-map', phrases: ['open map', 'map'] },
+            run: () => setMapOpen(true),
+          });
+        } else {
+          topBarCommands.push({
+            candidate: { id: 'topbar-show-controls', phrases: ['show controls', 'close map', 'back'] },
+            run: () => setMapOpen(false),
+          });
+        }
+        const matched = matchVoiceCommand(transcript, topBarCommands.map((c) => c.candidate));
+        if (matched) {
+          topBarCommands.find((c) => c.candidate.id === matched)?.run();
+          return;
+        }
+      }
+
+      if (!mapOpen && modeBVoiceRef.current) {
+        matchedCommand = modeBVoiceRef.current(transcript);
+      } else if (mapOpen && view && yourTurn && !gameOver && !view.pendingChoice && view.phase === 'actionResolution' && playEventActs.length > 0) {
+        const eventCards = playEventActs.map((a) => ({
+          id: a.cardId,
+          name: EVENT_BY_ID[a.cardId]?.name ?? cardName(a.cardId),
+        }));
+        const cardCandidates = buildCardVoiceCandidates(eventCards, 'play');
+        const matchedCardId = matchVoiceCommand(transcript, cardCandidates);
+        if (matchedCardId) {
+          const act = playEventActs.find((a) => a.cardId === matchedCardId);
+          if (act) {
+            submitModeBAction(act);
+            matchedCommand = true;
+          }
+        }
+      }
+    }
+
+    if (!matchedCommand) {
+      const normalized = normalizeVoiceText(transcript);
+      if (VOICE_CONFIRM_PHRASES.has(normalized)) {
+        window.dispatchEvent(new CustomEvent('wotr-voice-confirm', { detail: { transcript } }));
+      }
+    }
+  });
 
   useEffect(() => {
     setPreviewRetryCount(0);
@@ -424,9 +767,6 @@ export function TabletopKioskOverlay({
     prevStateSig.current = stateSig;
   }, [stateSig, yourTurn, pendingKind, view?.phase]);
 
-  // Drop stale die selection if no longer in pool
-  const activeDie = selectedDie && view && (view.dice[me] ?? []).includes(selectedDie) ? selectedDie : null;
-
   const queue = (enqueue: () => void) => {
     try {
       enqueue();
@@ -444,42 +784,6 @@ export function TabletopKioskOverlay({
     };
     savePhysicalDiceConfig(next);
     setDiceConfigState(next);
-  };
-
-  const submitModeBAction = (action: WotrAction) => {
-    if (busy) return;
-    if (action.kind === 'advanceHoldBack' && !action.back) {
-      setMapOpen(true);
-      onAction(action);
-      return;
-    }
-    if ((action.kind === 'advanceChoice' || action.kind === 'relieveAdvance' || action.kind === 'besiegerAdvance') && action.advance && !action.move) {
-      setMapOpen(true);
-      onAction(action);
-      return;
-    }
-
-    const dieFree = (action.kind === 'playEvent' && view?.pendingChoice?.kind === 'freeCharEvent')
-      || (action.kind === 'moveCharacter' && view?.pendingChoice?.kind === 'charMove2');
-    if (!dieFree && DIE_BEARING.has(action.kind) && !(action as { die?: DieFace }).die && view && you) {
-      if (activeDie) {
-        onAction({ ...action, die: activeDie } as WotrAction);
-        setSelectedDie(null);
-        return;
-      }
-      const opts = dieOptions(action, view, you);
-      const easy = trivialDie(opts, action.kind);
-      if (easy) {
-        onAction({ ...action, die: easy } as WotrAction);
-        return;
-      }
-      if (opts.length > 1) {
-        setPendingDiePick(action);
-        return;
-      }
-    }
-    onAction(action);
-    setSelectedDie(null);
   };
 
   const aiHandSlotsLabel = getAiHandSlotCount() === 0
@@ -584,6 +888,18 @@ export function TabletopKioskOverlay({
           fontSize: 12,
           color: '#cbbf9a',
         }}>
+          {lastHeard && (
+            <span style={{ fontSize: 11, color: '#cbbf9a', opacity: 0.85, maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`Heard: ${lastHeard}`}>
+              "{lastHeard}"
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setVoiceEnabled((v) => !v)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11 }}
+          >
+            {voiceEnabled ? '🎤 Voice On' : '🔇 Voice Off'}
+          </button>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: bridgeDot }} />
             Bridge {snapshot.connected ? 'connected' : 'disconnected'}
@@ -678,6 +994,18 @@ export function TabletopKioskOverlay({
           fontSize: 12,
           color: '#cbbf9a',
         }}>
+          {lastHeard && (
+            <span style={{ fontSize: 11, color: '#cbbf9a', opacity: 0.85, maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`Heard: ${lastHeard}`}>
+              "{lastHeard}"
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setVoiceEnabled((v) => !v)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11 }}
+          >
+            {voiceEnabled ? '🎤 Voice On' : '🔇 Voice Off'}
+          </button>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: bridgeDot }} />
             Bridge {snapshot.connected ? 'connected' : 'disconnected'}
@@ -846,6 +1174,13 @@ export function TabletopKioskOverlay({
               </div>
               <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
                 {activePrompt.label}
+                {voice.supported && (
+                <div style={{ fontSize: 11, color: voice.listening ? '#8c8' : '#cbbf9a', marginBottom: 8 }}>
+                  {voice.listening ? '🎤 Listening…' : 'Mic idle'}
+                  {voice.lastTranscript ? ` · Heard: "${voice.lastTranscript}"` : ''}
+                  {voice.error ? ` · Mic error: ${voice.error}` : ''}
+                </div>
+                )}
               </div>
               <div style={{
                 padding: '10px 12px',
@@ -934,6 +1269,13 @@ export function TabletopKioskOverlay({
               </div>
               <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
                 {activePrompt.label}
+                {voice.supported && (
+                <div style={{ fontSize: 11, color: voice.listening ? '#8c8' : '#cbbf9a', marginBottom: 8 }}>
+                  {voice.listening ? '🎤 Listening…' : 'Mic idle'}
+                  {voice.lastTranscript ? ` · Heard: "${voice.lastTranscript}"` : ''}
+                  {voice.error ? ` · Mic error: ${voice.error}` : ''}
+                </div>
+                )}
               </div>
               <input
                 autoFocus
@@ -1024,6 +1366,18 @@ export function TabletopKioskOverlay({
         )}
 
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
+          {lastHeard && (
+            <span style={{ fontSize: 11, color: '#cbbf9a', opacity: 0.85, maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`Heard: ${lastHeard}`}>
+              "{lastHeard}"
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setVoiceEnabled((v) => !v)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11 }}
+          >
+            {voiceEnabled ? '🎤 Voice On' : '🔇 Voice Off'}
+          </button>
           {snapshot.scanWarning && (
             <span role="alert" style={{ color: '#ff9b9b', fontSize: 11 }}>{snapshot.scanWarning}</span>
           )}
@@ -1297,6 +1651,7 @@ export function TabletopKioskOverlay({
           me={me}
           legalActions={legalActions}
           activeDie={activeDie}
+          playEventActs={playEventActs}
           busy={busy}
           errorMsg={errorMsg}
           pendingDiePick={pendingDiePick}
@@ -1316,6 +1671,7 @@ export function TabletopKioskOverlay({
           onSetRingFrom={setRingFrom}
           onToggleEvents={() => setEventsExpanded((v) => !v)}
           onOpenMap={() => setMapOpen(true)}
+          onVoiceHandler={handleModeBVoiceRegistration}
           buttonStyle={buttonStyle}
           primaryButtonStyle={primaryButtonStyle}
           mapButtonStyle={mapButtonStyle}
@@ -1330,6 +1686,7 @@ function ModeBOverlay({
   me,
   legalActions,
   activeDie,
+  playEventActs,
   busy,
   errorMsg,
   pendingDiePick,
@@ -1345,6 +1702,7 @@ function ModeBOverlay({
   onSetRingFrom,
   onToggleEvents,
   onOpenMap,
+  onVoiceHandler,
   buttonStyle,
   primaryButtonStyle,
   mapButtonStyle,
@@ -1353,6 +1711,7 @@ function ModeBOverlay({
   me: Side;
   legalActions: WotrAction[];
   activeDie: DieFace | null;
+  playEventActs: Extract<WotrAction, { kind: 'playEvent' }>[];
   busy: boolean;
   errorMsg: string | null;
   pendingDiePick: WotrAction | null;
@@ -1368,6 +1727,7 @@ function ModeBOverlay({
   onSetRingFrom: (face: DieFace | null) => void;
   onToggleEvents: () => void;
   onOpenMap: () => void;
+  onVoiceHandler?: (handler: ((transcript: string) => boolean) | null) => void;
   buttonStyle: React.CSSProperties;
   primaryButtonStyle: React.CSSProperties;
   mapButtonStyle: React.CSSProperties;
@@ -1419,17 +1779,6 @@ function ModeBOverlay({
     || a.kind === 'forceDiscardCard',
   );
 
-  const playEventActs = useMemo(() => {
-    const seen = new Set<string>();
-    const out: Extract<WotrAction, { kind: 'playEvent' }>[] = [];
-    for (const a of filteredActions) {
-      if (a.kind !== 'playEvent' || seen.has(a.cardId)) continue;
-      seen.add(a.cardId);
-      out.push(a);
-    }
-    return out;
-  }, [filteredActions]);
-
   // Any remaining non-spatial pendingChoice actions (advanceChoice, relieveAdvance, besiegerAdvance, simple eventTarget, etc.)
   const simplePendingActs = orderedActions.filter((a) => !isSpatialAction(a) && a !== doneAct && a !== passAct);
 
@@ -1443,6 +1792,377 @@ function ModeBOverlay({
     }
     onSubmit(action);
   };
+
+  const voiceHandlerRef = useRef<(transcript: string) => boolean>(() => false);
+
+  voiceHandlerRef.current = (transcript: string) => {
+    // 1. Die Disambiguation
+    if (pendingDiePick) {
+      const disambigCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [
+        {
+          candidate: { id: 'disambig-cancel', phrases: ['cancel'] },
+          run: () => onCancelDiePick(),
+        },
+      ];
+      for (const face of dieOptions(pendingDiePick, view, me)) {
+        disambigCommands.push({
+          candidate: { id: `disambig-face-${face}`, phrases: dieFacePhrases(face) },
+          run: () => {
+            onCancelDiePick();
+            onSubmit({ ...pendingDiePick, die: face } as WotrAction);
+          },
+        });
+      }
+      const matched = matchVoiceCommand(transcript, disambigCommands.map((c) => c.candidate));
+      if (matched) {
+        disambigCommands.find((c) => c.candidate.id === matched)?.run();
+        return true;
+      }
+      return false;
+    }
+
+    // 2. Mordor Confirmation
+    if (mordorHeld && enterMordorAct) {
+      const mordorCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [
+        {
+          candidate: { id: 'mordor-enter', phrases: ['enter mordor', 'mordor first'] },
+          run: () => {
+            onSetMordorHeld(null);
+            onSubmit(enterMordorAct);
+          },
+        },
+        {
+          candidate: { id: 'mordor-continue', phrases: ['end anyway', 'skip anyway', 'continue anyway'] },
+          run: () => {
+            const a = mordorHeld;
+            onSetMordorHeld(null);
+            onSubmit(a);
+          },
+        },
+        {
+          candidate: { id: 'mordor-cancel', phrases: ['cancel'] },
+          run: () => onSetMordorHeld(null),
+        },
+      ];
+      const matched = matchVoiceCommand(transcript, mordorCommands.map((c) => c.candidate));
+      if (matched) {
+        mordorCommands.find((c) => c.candidate.id === matched)?.run();
+        return true;
+      }
+      return false;
+    }
+
+    // 3. Simple PendingChoice
+    if (pendingChoice && (isSimplePending || simplePendingActs.length > 0 || !!doneAct) && !isSimpleChoiceEmpty(pendingChoice.kind, simplePendingActs, !!doneAct)) {
+      const pendingCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [];
+      if (doneAct) {
+        pendingCommands.push({
+          candidate: { id: 'pending-done', phrases: ['done', 'finish', describeAction(doneAct, view)] },
+          run: () => onSubmit(doneAct),
+        });
+      }
+      if (pendingChoice.kind === 'discardCard') {
+        const discardActs = simplePendingActs.filter(
+          (a): a is Extract<WotrAction, { kind: 'discardCard' }> => a.kind === 'discardCard',
+        );
+        const discardCards = discardActs.map((a) => ({
+          id: a.card,
+          name: EVENT_BY_ID[a.card]?.name ?? cardName(a.card),
+        }));
+        const cardCandidates = buildCardVoiceCandidates(discardCards, 'discard');
+        for (const cand of cardCandidates) {
+          const action = discardActs.find((a) => a.card === cand.id);
+          if (action) {
+            pendingCommands.push({
+              candidate: cand,
+              run: () => onSubmit(action),
+            });
+          }
+        }
+      } else {
+        simplePendingActs.forEach((action, index) => {
+          const label = action.kind === 'playCombatCard' && action.cardId
+            ? combatTitle(action.cardId)
+            : describeAction(action, view);
+          pendingCommands.push({
+            candidate: { id: `simple-pending-${index}`, phrases: [label] },
+            run: () => onSubmit(action),
+          });
+        });
+      }
+      const matched = matchVoiceCommand(transcript, pendingCommands.map((c) => c.candidate));
+      if (matched) {
+        pendingCommands.find((c) => c.candidate.id === matched)?.run();
+        return true;
+      }
+      return false;
+    }
+
+    // 4. Non-pendingChoice Phases
+    if (!pendingChoice) {
+      const phaseCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [];
+
+      if (view.phase === 'fellowship') {
+        if (enterMordorAct) {
+          phaseCommands.push({
+            candidate: { id: 'fellowship-enter-mordor', phrases: ['enter mordor', 'mordor'] },
+            run: () => onSubmit(enterMordorAct),
+          });
+        }
+        if (skipFellowshipAct) {
+          phaseCommands.push({
+            candidate: {
+              id: 'fellowship-skip',
+              phrases: [
+                'end the fellowship phase',
+                'end fellowship phase',
+                'end fellowship',
+                'fellowship phase',
+                'and the fellowship phase',
+                'and fellowship phase',
+                'and the fellowship',
+                'and fellowship',
+                'and phase',
+                'end phase',
+                'skip',
+                'skip fellowship',
+              ],
+            },
+            run: () => handleFellowshipClick(skipFellowshipAct),
+          });
+        }
+        for (const action of changeGuideActs) {
+          const compName = charName(action.companion).toLowerCase();
+          const shortName = compName.split(' ')[0] ?? compName;
+          const phrases = new Set<string>([
+            compName,
+            shortName,
+            `make ${shortName} the guide`,
+            `change guide to ${shortName}`,
+          ]);
+          if (shortName !== compName) {
+            phrases.add(`make ${compName} the guide`);
+            phrases.add(`change guide to ${compName}`);
+          }
+          phaseCommands.push({
+            candidate: {
+              id: `fellowship-guide-${action.companion}`,
+              phrases: Array.from(phrases),
+            },
+            run: () => handleFellowshipClick(action),
+          });
+        }
+      } else if (view.phase === 'huntAllocation' && allocateHuntActs.length > 0) {
+        const numberWords: Record<number, string> = {
+          0: 'zero',
+          1: 'one',
+          2: 'two',
+          3: 'three',
+          4: 'four',
+          5: 'five',
+          6: 'six',
+        };
+        for (const action of allocateHuntActs) {
+          const n = action.dice;
+          const word = numberWords[n];
+          const phrases = [`allocate ${n}`, String(n)];
+          if (word) {
+            phrases.push(`allocate ${word}`, word);
+          }
+          phaseCommands.push({
+            candidate: { id: `hunt-allocate-${n}`, phrases },
+            run: () => onSubmit(action),
+          });
+        }
+      } else if (view.phase === 'actionResolution') {
+        if (activeDie) {
+          phaseCommands.push({
+            candidate: { id: 'action-show-all', phrases: ['show all', 'all dice', 'show all dice'] },
+            run: () => onSelectDie(null),
+          });
+        }
+        if (doneAct) {
+          phaseCommands.push({
+            candidate: { id: 'action-done', phrases: ['done', 'finish'] },
+            run: () => onSubmit(doneAct),
+          });
+        } else if (passAct && !activeDie && !busy) {
+          phaseCommands.push({
+            candidate: { id: 'action-pass', phrases: ['pass'] },
+            run: () => onSubmit(passAct),
+          });
+        }
+
+        // Simple actions
+        for (const action of simpleResolutionActs) {
+          if (action.kind === 'moveFellowship') {
+            phaseCommands.push({
+              candidate: { id: 'action-move-fellowship', phrases: ['move fellowship', 'move'] },
+              run: () => onSubmit(action),
+            });
+          } else if (action.kind === 'hideFellowship') {
+            phaseCommands.push({
+              candidate: { id: 'action-hide-fellowship', phrases: ['hide fellowship', 'hide'] },
+              run: () => onSubmit(action),
+            });
+          } else if (action.kind === 'drawEvent') {
+            const deck = action.deck;
+            phaseCommands.push({
+              candidate: {
+                id: `action-draw-${deck}`,
+                phrases: deck === 'character'
+                  ? ['draw character', 'draw character card']
+                  : ['draw strategy', 'draw strategy card'],
+              },
+              run: () => onSubmit(action),
+            });
+          } else if (action.kind === 'diplomaticAction') {
+            const nationId = action.nation;
+            const nationDisplay = (nationId === 'north' ? 'the north' : nationName(nationId)).toLowerCase();
+            const nationVariants = [nationDisplay];
+            if (nationId === 'north') {
+              nationVariants.push('north');
+            } else if (nationId !== nationDisplay) {
+              nationVariants.push(nationId);
+            }
+            const phrases: string[] = [];
+            for (const n of nationVariants) {
+              phrases.push(n, `advance ${n}`, `diplomacy ${n}`, `diplomacy advance ${n}`);
+            }
+            phaseCommands.push({
+              candidate: {
+                id: `action-advance-${nationId}`,
+                phrases,
+              },
+              run: () => onSubmit(action),
+            });
+          } else {
+            phaseCommands.push({
+              candidate: {
+                id: `action-simple-${action.kind}`,
+                phrases: [describeAction(action, view)],
+              },
+              run: () => onSubmit(action),
+            });
+          }
+        }
+
+        // Elven Ring Controls
+        if (ringActs.length > 0) {
+          if (!ringFrom) {
+            for (const from of ringFromFaces) {
+              const name = faceName(from).toLowerCase();
+              const phrases = [`ring ${name}`, `use ring ${name}`];
+              if (from === 'armyMuster') {
+                phrases.push('ring army muster', 'ring muster army', 'ring hybrid');
+              }
+              phaseCommands.push({
+                candidate: { id: `ring-from-${from}`, phrases },
+                run: () => onSetRingFrom(from),
+              });
+            }
+          } else {
+            for (const action of ringActs.filter((a) => a.from === ringFrom)) {
+              const phrases: string[] = [];
+              if (action.to === 'eye') {
+                phrases.push('eye', 'sauron', 'hunt box');
+              } else {
+                phrases.push(faceName(action.to).toLowerCase());
+                if (action.to === 'armyMuster') {
+                  phrases.push('army muster', 'muster army', 'hybrid', 'double');
+                }
+              }
+              phaseCommands.push({
+                candidate: { id: `ring-to-${action.to}`, phrases },
+                run: () => {
+                  onSetRingFrom(null);
+                  onSubmit(action);
+                },
+              });
+            }
+            phaseCommands.push({
+              candidate: { id: 'ring-cancel', phrases: ['cancel'] },
+              run: () => onSetRingFrom(null),
+            });
+          }
+        }
+
+        // Event toggle & cards in hand
+        if (playEventActs.length > 0) {
+          phaseCommands.push({
+            candidate: {
+              id: 'action-toggle-events',
+              phrases: ['events', 'play event', 'show events', 'event cards'],
+            },
+            run: () => onToggleEvents(),
+          });
+          const eventCards = playEventActs.map((a) => ({
+            id: a.cardId,
+            name: EVENT_BY_ID[a.cardId]?.name ?? cardName(a.cardId),
+          }));
+          const cardCandidates = buildCardVoiceCandidates(eventCards, 'play');
+          for (const cand of cardCandidates) {
+            const action = playEventActs.find((a) => a.cardId === cand.id);
+            if (action) {
+              phaseCommands.push({
+                candidate: cand,
+                run: () => onSubmit(action),
+              });
+            }
+          }
+        }
+
+        // Discard die
+        if (skipActs.length > 0) {
+          if (skipFaces.length === 1) {
+            const face = skipFaces[0]!;
+            const name = faceName(face).toLowerCase();
+            phaseCommands.push({
+              candidate: {
+                id: 'action-discard-single',
+                phrases: ['discard', `discard ${name}`, `discard ${face}`],
+              },
+              run: () => onSubmit(skipActs[0]!),
+            });
+          } else if (!skipPicking) {
+            phaseCommands.push({
+              candidate: {
+                id: 'action-discard-start',
+                phrases: ['discard', 'discard die', 'discard action die'],
+              },
+              run: () => onToggleSkipPicking(),
+            });
+          } else {
+            for (const face of skipFaces) {
+              const name = faceName(face).toLowerCase();
+              phaseCommands.push({
+                candidate: {
+                  id: `action-discard-face-${face}`,
+                  phrases: [`discard ${name}`, `discard ${face}`, name, face],
+                },
+                run: () => onSubmit({ kind: 'skipDie', face }),
+              });
+            }
+          }
+        }
+      }
+
+      const matched = matchVoiceCommand(transcript, phaseCommands.map((c) => c.candidate));
+      if (matched) {
+        phaseCommands.find((c) => c.candidate.id === matched)?.run();
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  useEffect(() => {
+    onVoiceHandler?.((t) => voiceHandlerRef.current(t));
+    return () => {
+      onVoiceHandler?.(null);
+    };
+  }, [onVoiceHandler]);
 
   return (
     <div style={{

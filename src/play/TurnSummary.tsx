@@ -50,8 +50,27 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
     setChecked(new Set());
   }, [block]);
 
-  if (!yourTurn || oppActions.length === 0 || block === dismissed || view.pendingChoice || view.pendingCombat || hold) return null;
+  const isShowing = yourTurn && oppActions.length > 0 && block !== dismissed && !view.pendingChoice && !view.pendingCombat && !hold;
   const dismiss = () => setDismissed(block);
+  const allChecked = items.length === 0 || items.every((_, idx) => checked.has(idx));
+  const canMarkAll = isShowing && !allChecked;
+
+  const handleMarkAll = () => {
+    setChecked(new Set(items.map((_, idx) => idx)));
+    dismiss();
+  };
+
+  useEffect(() => {
+    const onConfirm = () => {
+      if (canMarkAll) {
+        handleMarkAll();
+      }
+    };
+    window.addEventListener('wotr-voice-confirm', onConfirm);
+    return () => window.removeEventListener('wotr-voice-confirm', onConfirm);
+  }, [canMarkAll, items, block]);
+
+  if (!isShowing) return null;
   const oppName = you === 'fp' ? 'Shadow' : you === 'shadow' ? 'Free Peoples' : 'the opponent';
   // A battle you started can finish without needing you again — the opponent picks
   // their card, the dice fall, casualties are forced — and you next get control after
@@ -75,8 +94,6 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
       return next;
     });
   };
-
-  const allChecked = items.length === 0 || items.every((_, idx) => checked.has(idx));
 
   const row = (e: (typeof items)[number], i: number) => {
     const isChecked = checked.has(i);
@@ -167,7 +184,7 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
                 📜 Full log
               </button>
             )}
-            {!allChecked && (
+            {canMarkAll && (
               <button
                 style={{
                   ...btn,
@@ -179,10 +196,7 @@ export function TurnSummary({ view, yourTurn, you, onOpenLog, hold }: { view: Ga
                   fontSize: 13,
                   padding: '7px 14px',
                 }}
-                onClick={() => {
-                  setChecked(new Set(items.map((_, idx) => idx)));
-                  dismiss();
-                }}
+                onClick={handleMarkAll}
               >
                 Mark all & Continue
               </button>

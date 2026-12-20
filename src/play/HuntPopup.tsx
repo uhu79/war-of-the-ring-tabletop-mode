@@ -7,6 +7,7 @@
 // — report: an unsuccessful Hunt was buried by the AI recap the instant it
 // resolved). Hunt-damage CHOICES are handled by the DecisionModal; this waits
 // until no choice is pending.
+import { useEffect } from 'react';
 import type { GameState } from '../engine/types';
 import { huntResolutionPending } from '../engine/hunt';
 import { RollLine, CorruptionLine, HuntTileFace, strongholdRevealLine } from './huntView';
@@ -21,19 +22,28 @@ export const huntResultPending = (view: GameState, seen: number): boolean =>
   (view.hunt.draws ?? []).some((d) => d.seq > seen) && !huntResolutionPending(view);
 
 export function HuntPopup({ view, seen, onSeen }: { view: GameState; seen: number; onSeen: (seq: number) => void }) {
+  const isPending = huntResultPending(view, seen);
   const draws = view.hunt.draws ?? [];
-  if (!huntResultPending(view, seen)) return null;
   // One popup per independent draw: a Hunt roll's tiles together, but a tile some other
   // source drew (a Stronghold reveal, an Event card, the Balrog) in a popup of its own,
   // queued one after the other. They used to share one popup under whichever roll came
   // first (player reports 0u1q454220715m2b, 4t3r27062w29120h).
   const unseen = draws.filter((d) => d.seq > seen);
   const keyOf = (d: (typeof draws)[number]) => d.source ?? JSON.stringify(d.roll ?? null);
-  const firstKey = keyOf(unseen[0]!);
+  const firstKey = unseen[0] ? keyOf(unseen[0]) : '';
   const fresh: typeof unseen = [];
   for (const d of unseen) { if (keyOf(d) !== firstKey) break; fresh.push(d); }
-  const maxSeq = Math.max(...fresh.map((d) => d.seq));
+  const maxSeq = fresh.length > 0 ? Math.max(...fresh.map((d) => d.seq)) : -1;
   const dismiss = () => onSeen(maxSeq);
+
+  useEffect(() => {
+    if (!isPending) return;
+    const onConfirm = () => dismiss();
+    window.addEventListener('wotr-voice-confirm', onConfirm);
+    return () => window.removeEventListener('wotr-voice-confirm', onConfirm);
+  }, [isPending, maxSeq, onSeen]);
+
+  if (!isPending) return null;
   const roll = fresh.find((d) => d.roll)?.roll;
   // A drawn tile revealed the Fellowship — call it out loudly. The reveal is shown
   // either once it's flipped, or while the reveal-and-move prompt is still pending

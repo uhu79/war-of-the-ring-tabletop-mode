@@ -3,7 +3,7 @@
 // seq; PlayPage tracks the highest seq shown (so the opponent's recap can wait for
 // this to be acknowledged) and each notice pops exactly once. Waits until no
 // decision is pending so it never sits over a choice modal.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { GameState } from '../engine/types';
 import { CDie } from './combatDice';
 
@@ -24,9 +24,9 @@ export function NoticePopup({ view, seen, onSeen }: { view: GameState; seen: num
   const notices = view.notices ?? [];
   const fresh = notices.filter((n) => n.seq > seen);
   const [checked, setChecked] = useState<Set<number>>(new Set());
+  const pending = noticePending(view, seen);
 
-  if (!noticePending(view, seen)) return null;
-  const maxSeq = Math.max(...fresh.map((n) => n.seq));
+  const maxSeq = fresh.length > 0 ? Math.max(...fresh.map((n) => n.seq)) : -1;
   const dismiss = () => onSeen(maxSeq);
   // Each notice carries its own heading; the popup used to hardcode "A Nation is
   // Roused", so Athelas's healing roll announced itself as a nation going to war
@@ -45,6 +45,28 @@ export function NoticePopup({ view, seen, onSeen }: { view: GameState; seen: num
   };
 
   const allChecked = fresh.every((n) => checked.has(n.seq));
+  const canMarkAll = pending && !allChecked && fresh.length > 1;
+
+  const handleMarkAll = () => {
+    setChecked(new Set(fresh.map((n) => n.seq)));
+    dismiss();
+  };
+
+  useEffect(() => {
+    const onConfirm = () => {
+      if (pending) {
+        if (!allChecked && fresh.length > 1) {
+          handleMarkAll();
+        } else if (fresh.length === 1 || allChecked) {
+          dismiss();
+        }
+      }
+    };
+    window.addEventListener('wotr-voice-confirm', onConfirm);
+    return () => window.removeEventListener('wotr-voice-confirm', onConfirm);
+  }, [pending, allChecked, fresh, maxSeq, onSeen]);
+
+  if (!pending) return null;
 
   return (
     <div style={backdrop} onClick={allChecked ? dismiss : undefined}>
@@ -88,7 +110,7 @@ export function NoticePopup({ view, seen, onSeen }: { view: GameState; seen: num
           })}
         </ul>
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
-          {!allChecked && fresh.length > 1 && (
+          {canMarkAll && (
             <button
               style={{
                 ...btn,
@@ -99,10 +121,7 @@ export function NoticePopup({ view, seen, onSeen }: { view: GameState; seen: num
                 fontSize: 13,
                 padding: '7px 14px',
               }}
-              onClick={() => {
-                setChecked(new Set(fresh.map((n) => n.seq)));
-                dismiss();
-              }}
+              onClick={handleMarkAll}
             >
               Mark all & Continue
             </button>
