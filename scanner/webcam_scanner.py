@@ -178,24 +178,46 @@ def create_stream_handler(frame_state, frame_condition, stop_event):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
-            if self.path.partition("?")[0] != "/stream":
+            path = self.path.partition("?")[0]
+            if path == "/snapshot":
+                with frame_condition:
+                    jpeg = frame_state["jpeg"]
+
+                self.send_response(200 if jpeg is not None else 204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate, max-age=0",
+                )
+                if jpeg is not None:
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(jpeg)))
+                self.end_headers()
+                if jpeg is not None:
+                    try:
+                        self.wfile.write(jpeg)
+                    except OSError:
+                        pass
+                return
+
+            if path != "/stream":
                 self.send_error(404)
                 return
 
-            self.send_response(200)
-            self.send_header(
-                "Content-Type",
-                "multipart/x-mixed-replace; boundary=frame",
-            )
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            sequence = 0
-            frame_interval = 1.0 / STREAM_FPS
-            last_sent = 0.0
             try:
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type",
+                    "multipart/x-mixed-replace; boundary=frame",
+                )
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                sequence = 0
+                frame_interval = 1.0 / STREAM_FPS
+                last_sent = 0.0
                 while not stop_event.is_set():
                     with frame_condition:
                         frame_condition.wait_for(
@@ -432,13 +454,18 @@ def main():
             cv2.putText(display, header, (14, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(display, status, (14, y_offset + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
 
-            encoded, jpeg = cv2.imencode(
-                ".jpg",
-                display,
-                [cv2.IMWRITE_JPEG_QUALITY, 80],
-            )
+            try:
+                encoded, jpeg = cv2.imencode(
+                    ".jpg",
+                    display,
+                    [cv2.IMWRITE_JPEG_QUALITY, 80],
+                )
+            except cv2.error as error:
+                print(f"MJPEG frame encoding failed: {type(error).__name__}")
+                continue
             if not encoded:
-                raise RuntimeError("Could not JPEG-encode the webcam display frame")
+                print("MJPEG frame encoding failed.")
+                continue
             with frame_condition:
                 frame_state["jpeg"] = jpeg.tobytes()
                 frame_state["sequence"] += 1
