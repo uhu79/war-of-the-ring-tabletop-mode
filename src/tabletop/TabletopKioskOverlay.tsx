@@ -257,6 +257,38 @@ const CHOICE_HEADING: Record<string, string> = {
   freeCharEvent: 'The Ents Awake — Free Character Event Card?',
 };
 
+interface TabletopDevices {
+  cameraId: string;
+  micId: string;
+  speakerId: string;
+}
+
+const DEVICES_STORAGE_KEY = 'wotr.tabletop.devices';
+const DEFAULT_DEVICES: TabletopDevices = {
+  cameraId: 'default',
+  micId: 'default',
+  speakerId: 'default',
+};
+
+function loadDeviceSettings(): TabletopDevices {
+  try {
+    const raw = localStorage.getItem(DEVICES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          cameraId: typeof parsed.cameraId === 'string' ? parsed.cameraId : 'default',
+          micId: typeof parsed.micId === 'string' ? parsed.micId : 'default',
+          speakerId: typeof parsed.speakerId === 'string' ? parsed.speakerId : 'default',
+        };
+      }
+    }
+  } catch {
+    // fallback
+  }
+  return DEFAULT_DEVICES;
+}
+
 export interface TabletopKioskOverlayProps {
   aiSide?: Side | null;
   onResyncOpeningHand?: (turn?: number, promptId?: string) => Promise<OpeningHandResyncResult>;
@@ -324,6 +356,161 @@ export function TabletopKioskOverlay({
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [lastHeard, setLastHeard] = useState<string | null>(null);
   const modeBVoiceRef = useRef<((transcript: string) => boolean) | null>(null);
+
+  const [deviceSettings, setDeviceSettings] = useState<TabletopDevices>(loadDeviceSettings);
+  const [availableDevices, setAvailableDevices] = useState<MediaDeviceInfo[]>([]);
+  const [testingMic, setTestingMic] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micAnimFrameRef = useRef<number | null>(null);
+
+  const updateDeviceSetting = useCallback((key: keyof TabletopDevices, value: string) => {
+    setDeviceSettings((prev) => {
+      const next = { ...prev, [key]: value };
+      try {
+        localStorage.setItem(DEVICES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const stopMicTest = useCallback(() => {
+    if (micAnimFrameRef.current !== null) {
+      cancelAnimationFrame(micAnimFrameRef.current);
+      micAnimFrameRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      void micAudioCtxRef.current.close().catch(() => {});
+      micAudioCtxRef.current = null;
+    }
+    setMicLevel(0);
+    setTestingMic(false);
+  }, []);
+
+  useEffect(() => {
+    if (!settingsOpen && testingMic) {
+      stopMicTest();
+    }
+  }, [settingsOpen, testingMic, stopMicTest]);
+
+  useEffect(() => {
+    return () => {
+      stopMicTest();
+    };
+  }, [stopMicTest]);
+
+  const startMicTest = useCallback(async () => {
+    stopMicTest();
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        return;
+      }
+      const constraints: MediaStreamConstraints = {
+        audio: deviceSettings.micId && deviceSettings.micId !== 'default'
+          ? { deviceId: { exact: deviceSettings.micId } }
+          : true,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      micStreamRef.current = stream;
+
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      micAudioCtxRef.current = ctx;
+
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      setTestingMic(true);
+
+      const tick = () => {
+        analyser.getByteFrequencyData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          sum += dataArray[i]!;
+        }
+        const avg = sum / dataArray.length;
+        const level = Math.min(100, Math.round((avg / 128) * 100));
+        setMicLevel(level);
+        micAnimFrameRef.current = requestAnimationFrame(tick);
+      };
+      micAnimFrameRef.current = requestAnimationFrame(tick);
+    } catch (err) {
+      console.warn('Microphone test failed:', err);
+      stopMicTest();
+    }
+  }, [deviceSettings.micId, stopMicTest]);
+
+  const toggleMicTest = useCallback(() => {
+    if (testingMic) {
+      stopMicTest();
+    } else {
+      void startMicTest();
+    }
+  }, [testingMic, stopMicTest, startMicTest]);
+
+  const playTestSound = useCallback(async () => {
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      if (
+        deviceSettings.speakerId &&
+        deviceSettings.speakerId !== 'default' &&
+        typeof (ctx as unknown as { setSinkId?: (id: string) => Promise<void> }).setSinkId === 'function'
+      ) {
+        try {
+          await (ctx as unknown as { setSinkId: (id: string) => Promise<void> }).setSinkId(deviceSettings.speakerId);
+        } catch (sinkErr) {
+          console.warn('Could not set speaker sinkId:', sinkErr);
+        }
+      }
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.1);
+      gain.gain.setValueAtTime(0.2, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.35);
+      setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 450);
+    } catch (err) {
+      console.warn('Speaker test sound failed:', err);
+    }
+  }, [deviceSettings.speakerId]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+    let active = true;
+    navigator.mediaDevices.enumerateDevices()
+      .then((devs) => {
+        if (active) setAvailableDevices(devs);
+      })
+      .catch((err) => {
+        console.warn('Failed to enumerate media devices:', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [settingsOpen]);
+
+  const videoDevices = useMemo(() => availableDevices.filter((d) => d.kind === 'videoinput'), [availableDevices]);
+  const audioInputDevices = useMemo(() => availableDevices.filter((d) => d.kind === 'audioinput'), [availableDevices]);
+  const audioOutputDevices = useMemo(() => availableDevices.filter((d) => d.kind === 'audiooutput'), [availableDevices]);
 
   const handleModeBVoiceRegistration = useCallback((handler: ((transcript: string) => boolean) | null) => {
     modeBVoiceRef.current = handler;
@@ -1456,6 +1643,136 @@ export function TabletopKioskOverlay({
                 ))}
               </div>
             ))}
+          </div>
+
+          <div style={{ borderTop: '1px solid #403522', paddingTop: 10, marginBottom: 10 }}>
+            <div style={{ color: '#cbbf9a', fontWeight: 600, marginBottom: 8 }}>Devices (Camera & Audio)</div>
+
+            {/* Camera */}
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ display: 'block', color: '#cbbf9a', fontSize: 11, marginBottom: 3 }}>Camera</label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select
+                  aria-label="Camera device"
+                  value={deviceSettings.cameraId}
+                  onChange={(event) => updateDeviceSetting('cameraId', event.currentTarget.value)}
+                  style={inputStyle}
+                >
+                  <option value="default">System/Windows Default</option>
+                  {deviceSettings.cameraId !== 'default' && !videoDevices.some((d) => d.deviceId === deviceSettings.cameraId) && (
+                    <option value={deviceSettings.cameraId}>Selected device (unavailable)</option>
+                  )}
+                  {videoDevices
+                    .filter((d) => d.deviceId && d.deviceId !== 'default')
+                    .map((d, i) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Camera ${i + 1}`}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => { void resetTabletopScanner(); }}
+                  style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                >
+                  Reset Cam
+                </button>
+              </div>
+            </div>
+
+            {/* Microphone */}
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ display: 'block', color: '#cbbf9a', fontSize: 11, marginBottom: 3 }}>Microphone</label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select
+                  aria-label="Microphone device"
+                  value={deviceSettings.micId}
+                  onChange={(event) => {
+                    if (testingMic) stopMicTest();
+                    updateDeviceSetting('micId', event.currentTarget.value);
+                  }}
+                  style={inputStyle}
+                >
+                  <option value="default">System/Windows Default</option>
+                  {deviceSettings.micId !== 'default' && !audioInputDevices.some((d) => d.deviceId === deviceSettings.micId) && (
+                    <option value={deviceSettings.micId}>Selected device (unavailable)</option>
+                  )}
+                  {audioInputDevices
+                    .filter((d) => d.deviceId && d.deviceId !== 'default')
+                    .map((d, i) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Microphone ${i + 1}`}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={toggleMicTest}
+                  style={{
+                    ...buttonStyle,
+                    padding: '5px 8px',
+                    fontSize: 11,
+                    whiteSpace: 'nowrap',
+                    background: testingMic ? '#5a2318' : buttonStyle.background,
+                    color: testingMic ? '#ffd0c0' : buttonStyle.color,
+                    border: testingMic ? '1px solid #a84d40' : buttonStyle.border,
+                  }}
+                >
+                  {testingMic ? 'Stop Test' : 'Test Mic'}
+                </button>
+              </div>
+              <div style={{ color: '#a89f87', fontSize: 11, marginTop: 4, lineHeight: 1.3 }}>
+                Browser SpeechRecognition uses the Windows/browser default microphone.
+              </div>
+              {testingMic && (
+                <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 11, color: '#cbbf9a' }}>Level:</span>
+                  <div style={{ flex: 1, height: 8, background: '#100e0b', borderRadius: 4, overflow: 'hidden', border: '1px solid #5a4a2a' }}>
+                    <div
+                      style={{
+                        width: `${micLevel}%`,
+                        height: '100%',
+                        background: micLevel > 75 ? '#d96b62' : micLevel > 30 ? '#72c879' : '#d49b4c',
+                        transition: 'width 0.08s ease-out',
+                      }}
+                    />
+                  </div>
+                  <span style={{ fontSize: 10, color: '#a89f87', minWidth: 26, textAlign: 'right' }}>{micLevel}%</span>
+                </div>
+              )}
+            </div>
+
+            {/* Speakers */}
+            <div style={{ marginBottom: 6 }}>
+              <label style={{ display: 'block', color: '#cbbf9a', fontSize: 11, marginBottom: 3 }}>Speakers</label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select
+                  aria-label="Speaker device"
+                  value={deviceSettings.speakerId}
+                  onChange={(event) => updateDeviceSetting('speakerId', event.currentTarget.value)}
+                  style={inputStyle}
+                >
+                  <option value="default">System/Windows Default</option>
+                  {deviceSettings.speakerId !== 'default' && !audioOutputDevices.some((d) => d.deviceId === deviceSettings.speakerId) && (
+                    <option value={deviceSettings.speakerId}>Selected device (unavailable)</option>
+                  )}
+                  {audioOutputDevices
+                    .filter((d) => d.deviceId && d.deviceId !== 'default')
+                    .map((d, i) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Speaker ${i + 1}`}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => { void playTestSound(); }}
+                  style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                >
+                  Test Sound
+                </button>
+              </div>
+            </div>
           </div>
 
           {!openingHandSynced && (
