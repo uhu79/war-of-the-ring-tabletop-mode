@@ -4,6 +4,27 @@ Tabletop Mode is a hybrid physical-digital integration for *War of the Ring (2nd
 
 ---
 
+## TL;DR — Quick Start
+
+To get the card scanner and tabletop mode working, run these **2 commands**:
+
+1. **Build the local card index** (one-time setup; crops event cards and generates the ORB feature index in `scanner/data/orb_index.pkl`):
+   ```bash
+   python scripts/crop_event_cards.py && python scanner/build_card_index.py
+   ```
+
+2. **Launch all tabletop services** (concurrently starts the Vite web app on port 5173, the Node.js bridge on port 8765, and the Python webcam scanner on port 8766):
+   ```bash
+   npm run tabletop:all
+   ```
+
+**Key Info:**
+- Open `http://localhost:5173` (Chrome/Edge recommended), start or resume a game vs the local AI, and click the **Tabletop** button in the bottom-left corner.
+- The webcam scanner recognizes physical event cards using OpenCV and feeds scans into the bridge; hold cards steady under the camera when prompted.
+- In blind AI draw mode, the camera preview hides card identity while showing the matching card back; in public mode, a live camera preview is displayed.
+
+---
+
 ## 1. Overview & Architecture
 
 Tabletop Mode decouples physical play from digital accounting through a lightweight bridge and modular kiosk UI:
@@ -35,24 +56,25 @@ Tabletop Mode decouples physical play from digital accounting through a lightwei
 │  - POST /api/prompt  (pushed by browser client)             │
 │  - POST /api/reset   (clears used IDs, bumps resetSeq)      │
 └──────────────────────────┬──────────────────────────────────┘
-                           │ HTTP / MJPEG (127.0.0.1:8766)
+                           │ HTTP (127.0.0.1:8766)
                            ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                Webcam Scanner (Python)                      │
 │  scanner/webcam_scanner.py                                  │
 │  - OpenCV ORB feature matching against card index           │
-│  - Serves live MJPEG stream on http://127.0.0.1:8766/stream │
+│  - Serves JPEG snapshots on http://127.0.0.1:8766/snapshot  │
+│    (GET /stream remains available for standalone debugging) │
 │  - Synchronizes active prompt and resets from bridge        │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ### Core Architecture Components
 
-- **`TabletopKioskOverlay.tsx`**: The primary full-screen kiosk HUD. Mounts inside `PlayPage.tsx` when tabletop mode is active. Replaces the standard desktop UI with tactile action cards, high-contrast prompt banners, live scanner stream preview, top-bar status indicators, and modal settings.
+- **`TabletopKioskOverlay.tsx`**: The primary full-screen kiosk HUD. Mounts inside `PlayPage.tsx` when tabletop mode is active. Replaces the standard desktop UI with tactile action cards, high-contrast prompt banners, live scanner camera snapshot preview (polling `GET /snapshot`), top-bar status indicators, and modal settings.
 - **`ModeBOverlay`**: Subcomponent of `TabletopKioskOverlay.tsx` that provides a streamlined, card-driven view of legal actions, action die filtering, fellowship management, hunt allocation, and ring usage tailored for large displays or touchscreens.
 - **Bridge Server (`bridgeServer.ts`)**: Runs on `http://127.0.0.1:8765`. Accepts scan events from the Python scanner, buffers them for browser consumption, routes active tabletop prompts from the frontend to the scanner, and handles game resets.
 - **Bridge Client (`bridgeClient.ts`)**: Polling loop in the browser that fetches scans from `GET /api/scans` every second, forwards active guided prompts to `POST /api/prompt`, and handles camera reset requests.
-- **Webcam Scanner (`scanner/webcam_scanner.py`)**: Python process using OpenCV ORB feature detection to recognize physical cards. Streams a live MJPEG feed on `http://127.0.0.1:8766/stream` so the overlay displays real-time camera guidance.
+- **Webcam Scanner (`scanner/webcam_scanner.py`)**: Python process using OpenCV ORB feature detection to recognize physical cards. Serves single-frame JPEG snapshots on `http://127.0.0.1:8766/snapshot` polled by the kiosk overlay, while `GET /stream` remains available for standalone debugging.
 - **Voice Pipeline**:
   - `useTabletopVoice.ts`: Web Speech API hook (`SpeechRecognition` / `webkitSpeechRecognition`) for continuous listening with auto-reconnect.
   - `parseVoiceDice.ts`: Tokenizer and parser for physical action dice faces and combat d6 numbers, supporting commands (`submit`, `clear`, `undo`).
@@ -71,7 +93,7 @@ Tabletop Mode decouples physical play from digital accounting through a lightwei
 1. **Node.js 18+** & npm.
 2. **Python 3.10+** with OpenCV, NumPy, and PyAudio/winsound (Windows).
 3. A connected USB/integrated webcam pointing down at your card scanning area.
-4. Pre-built card indices in `scanner/data/` (`cards_db.json`, `orb_index.pkl`, `id_map.json`).
+4. Pre-built card index in `scanner/data/orb_index.pkl` built by `python scripts/crop_event_cards.py && python scanner/build_card_index.py`.
 
 ### Running the Services
 
@@ -130,10 +152,14 @@ When a new game starts on Turn 1 with Tabletop Mode enabled:
 
 During opening hand setup, turn recovery draws (Turn 2+), or mid-turn event draws:
 - The UI presents a prompt showing deck type and current step (`Step 1/4`, etc.).
-- A live camera preview from `http://127.0.0.1:8766/stream` is displayed. If disconnected, automatic exponential backoff reconnects the feed.
+- An embedded camera snapshot preview is displayed by polling single-frame JPEG snapshots on `http://127.0.0.1:8766/snapshot` (with `GET /stream` remaining available for standalone browser debugging).
+- **Card Back Preview**: The matching face-down event card back is displayed side-by-side next to the camera preview (using cached card art or a clean fallback with deck color and label), providing an immediate visual guide for which physical deck to draw from.
 - **Duplicate Prevention**: The bridge tracks all scanned card IDs per game. If an already-scanned card is presented, the scanner beeps an error tone and the UI alerts with a dismissible duplicate warning.
 - **Reset Cam (R)**: Pressing <kbd>R</kbd> or clicking **Reset Cam (R)** calls `/api/reset`, which increments `resetSeq` and clears used card IDs in both the bridge and scanner.
 - **Blind AI Draws**: Scans for AI cards route IDs directly into the AI's private hand slots. Card names and art remain hidden from the human player.
+
+![Guided Card Scanning](../../docs/screenshots/tabletop_scanner01.png)
+*Guided blind card scanning wizard displaying the active draw prompt, camera view, and matching card-back reference.*
 
 ### AI Hand Slot Callouts (`ai_played_slot`)
 
@@ -144,16 +170,34 @@ When the AI plays or discards an Event card from hand:
   - **Matches** (voice `"matches"` / `"yes"` / `"correct"`): Confirms the correct card was retrieved.
   - **Wrong Card — Fix** (voice `"wrong"` / `"wrong card"` / `"fix"`): Opens an immediate scan prompt to scan the card actually pulled from Slot #X, automatically swapping it.
 
+### Physical Board Synchronization ("While You Waited")
+
+When the opponent or AI finishes their turn, the kiosk presents a step-by-step checklist of all actions taken so the physical board state can be updated:
+- Each move, attack, or muster is itemized with unit counts and origin/destination regions.
+- Players can check off items individually as they move physical pieces on the tabletop, or use **Mark all & Continue** (or say `"continue"` / `"mark all"`).
+
+![Physical Board Synchronization Checklist](../../docs/screenshots/tabletop_actionSync01.png)
+*Physical board synchronization checklist showing AI actions to mirror on the tabletop board before taking your turn.*
+
 ### Physical Dice Entry (`roll_action_dice` & `roll_combat_dice`)
 
 - **Physical Action Dice**: At the start of Action Resolution, an overlay prompt appears asking for rolled faces. Enter via voice (`"character, army, muster, event, hybrid, will"`), click buttons, or use speech shortcuts (`"submit"`, `"clear"`, `"undo"`).
 - **Physical Combat Dice**: When combat begins, digital resolution pauses, prompts for the physical d6 results (`"5, 6, 2, 4"` or voice dictation), and replays the battle from the snapshot using the exact physical rolls.
+
+![Physical Action Dice Entry](../../docs/screenshots/tabletop_diceroller01.png)
+*Physical action dice entry overlay supporting hands-free voice dictation or button input for rolled dice faces.*
 
 ### Mode B Overlay & Map View Toggling
 
 - **Mode B**: Full-screen kiosk layout displaying current phase, Fellowship status, Corruption, Elven Rings, Action Dice pool, and available actions.
 - **Map View**: For spatial actions (army movement, attacks, character movement), switch to the interactive map by clicking **Open Map** or saying `"open map"`. Switch back via **Show Controls** or saying `"show controls"` / `"close map"` / `"back"`.
 - Event cards can be played directly from hand in both Mode B and Map View.
+
+![Mode B Action Resolution](../../docs/screenshots/tabletop_actionResolution01.png)
+*Mode B kiosk overlay during Action Resolution displaying action dice, simple actions, hand cards, and ring conversions.*
+
+![Map View Toggling and Targeting](../../docs/screenshots/tabletop_mapSync01.png)
+*Contextual resolution prompt indicating when card choices or companion separations require targeting on the interactive map.*
 
 ---
 
@@ -162,7 +206,7 @@ When the AI plays or discards an Event card from hand:
 Tabletop Mode includes full hands-free voice control powered by the Web Speech API.
 
 - **Microphone Toggle**: Click **🎤 Voice On / 🔇 Voice Off** in the top bar to toggle listening.
-- **Heard Transcript Indicator**: The top bar displays the most recent recognized phrase in real time (e.g., `""muster""`).
+- **Heard Transcript Indicator**: The top bar displays the most recent recognized phrase in real time (e.g., `"muster"`).
 - **Confirmation Popups (`wotr-voice-confirm`)**: Standard game popups (`HuntPopup`, `NoticePopup`, `TurnSummary`) listen for the `wotr-voice-confirm` event. Saying `"ok"`, `"continue"`, or `"done"` advances popups hands-free.
 
 ### Voice Command Summary
@@ -260,7 +304,7 @@ scan prompt and swap only the placeholder card added by that action.
 Recover scans for cards discarded by the hand-limit choice are treated as stale,
 not swapped back into the hand, and their queued overrides are pruned. Event-card
 scan IDs are accepted only once per game; starting a new game resets that guard.
-AI card names and ids remain hidden until an AI card is actually played, when its slot
+AI card names and ids remain hidden until an AI card is actually played or discarded, when its slot
 callout is shown; unplayed AI cards stay opaque. Manual FP/AI draw scans, action dice,
 Hunt rolls/tiles, and Combat dice remain available;
 unmatched override queue entries are retained for a later matching engine call.
