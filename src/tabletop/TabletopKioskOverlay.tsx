@@ -317,6 +317,7 @@ export function TabletopKioskOverlay({
   const snapshot = useSyncExternalStore(subscribeTabletopBridge, getTabletopBridgeSnapshot);
   const activePrompt = useSyncExternalStore(subscribePrompts, getActivePrompt);
   const promptQueueCount = useSyncExternalStore(subscribePrompts, getPromptQueueCount);
+  const isScanPromptOpen = snapshot.enabled && activePrompt?.kind === 'scan_card';
 
   const [mapOpen, setMapOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -326,8 +327,9 @@ export function TabletopKioskOverlay({
   const [openingHandSynced, setOpeningHandSynced] = useState(false);
   const [showOpeningIntro, setShowOpeningIntro] = useState(false);
   const [openingIntroDismissed, setOpeningIntroDismissed] = useState(false);
-  const [previewRetryCount, setPreviewRetryCount] = useState(0);
-  const [previewReconnecting, setPreviewReconnecting] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState('');
+  const [snapshotRefreshToken, setSnapshotRefreshToken] = useState(0);
   const [wizardRunning, setWizardRunning] = useState(false);
   const [recoverWizardTurn, setRecoverWizardTurn] = useState<number | null>(null);
   const [midDrawPrompt, setMidDrawPrompt] = useState<{ id: string; isAi: boolean } | null>(null);
@@ -345,6 +347,7 @@ export function TabletopKioskOverlay({
   const [combatSide, setCombatSide] = useState<Side>('fp');
   const [combatDice, setCombatDice] = useState('6');
   const [combatRerollDice, setCombatRerollDice] = useState('');
+  const previewObjectUrlsRef = useRef(new Set<string>());
 
   // Mode B transient states
   const [selectedDie, setSelectedDie] = useState<DieFace | null>(null);
@@ -356,6 +359,79 @@ export function TabletopKioskOverlay({
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [lastHeard, setLastHeard] = useState<string | null>(null);
   const modeBVoiceRef = useRef<((transcript: string) => boolean) | null>(null);
+
+  const resetScannerAndRefresh = useCallback(() => {
+    void resetTabletopScanner().finally(() => {
+      setSnapshotRefreshToken((token) => token + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    for (const objectUrl of previewObjectUrlsRef.current) {
+      if (objectUrl !== previewUrl) {
+        URL.revokeObjectURL(objectUrl);
+        previewObjectUrlsRef.current.delete(objectUrl);
+      }
+    }
+  }, [previewUrl]);
+
+  useEffect(() => () => {
+    for (const objectUrl of previewObjectUrlsRef.current) {
+      URL.revokeObjectURL(objectUrl);
+    }
+    previewObjectUrlsRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    if (!isScanPromptOpen) {
+      setPreviewUrl(null);
+      setPreviewError('');
+      return;
+    }
+
+    const controller = new AbortController();
+    let timer: number | undefined;
+    let active = true;
+
+    const pollSnapshot = async () => {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:8766/snapshot?t=${Date.now()}`,
+          { signal: controller.signal, cache: 'no-store' },
+        );
+        if (!response.ok && response.status !== 204) {
+          throw new Error(`Camera snapshot request failed (HTTP ${response.status}).`);
+        }
+
+        setPreviewError('');
+        if (response.status !== 204) {
+          const blob = await response.blob();
+          if (active && !controller.signal.aborted) {
+            const objectUrl = URL.createObjectURL(blob);
+            previewObjectUrlsRef.current.add(objectUrl);
+            setPreviewUrl(objectUrl);
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setPreviewError(error instanceof Error
+            ? error.message
+            : 'Camera snapshot request failed.');
+        }
+      } finally {
+        if (active && !controller.signal.aborted) {
+          timer = window.setTimeout(pollSnapshot, 200);
+        }
+      }
+    };
+
+    void pollSnapshot();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isScanPromptOpen, snapshotRefreshToken]);
 
   const [deviceSettings, setDeviceSettings] = useState<TabletopDevices>(loadDeviceSettings);
   const [availableDevices, setAvailableDevices] = useState<MediaDeviceInfo[]>([]);
@@ -712,7 +788,7 @@ export function TabletopKioskOverlay({
           {
             candidate: { id: 'scan-reset', phrases: ['reset', 'reset cam', 'reset camera'] },
             run: () => {
-              void resetTabletopScanner();
+              resetScannerAndRefresh();
             },
           },
           {
@@ -829,20 +905,7 @@ export function TabletopKioskOverlay({
   });
 
   useEffect(() => {
-    setPreviewRetryCount(0);
-    setPreviewReconnecting(false);
-  }, [activePrompt?.id]);
-
-  useEffect(() => {
-    if (!previewReconnecting || activePrompt?.kind !== 'scan_card') return;
-    const retryTimer = window.setTimeout(() => {
-      setPreviewRetryCount((count) => count + 1);
-    }, 1000);
-    return () => window.clearTimeout(retryTimer);
-  }, [activePrompt?.id, activePrompt?.kind, previewReconnecting, previewRetryCount]);
-
-  useEffect(() => {
-    if (!snapshot.enabled || activePrompt?.kind !== 'scan_card') return;
+    if (!isScanPromptOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
@@ -851,12 +914,12 @@ export function TabletopKioskOverlay({
       }
       if (event.key.toLowerCase() === 'r') {
         event.preventDefault();
-        void resetTabletopScanner();
+        resetScannerAndRefresh();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [snapshot.enabled, activePrompt?.kind]);
+  }, [isScanPromptOpen, resetScannerAndRefresh]);
 
   useEffect(() => {
     setTabletopBridgeAiSide(aiSide);
@@ -1282,18 +1345,21 @@ export function TabletopKioskOverlay({
                 placeItems: 'center',
               }}>
                 <img
-                  src={`http://127.0.0.1:8766/stream?t=${activePrompt.id}&retry=${previewRetryCount}`}
+                  src={previewUrl ?? undefined}
                   alt="Card scanner feed"
-                  onError={() => setPreviewReconnecting(true)}
-                  onLoad={() => setPreviewReconnecting(false)}
-                  style={{ display: previewReconnecting ? 'none' : 'block', width: '100%' }}
+                  style={{ display: previewUrl ? 'block' : 'none', width: '100%', objectFit: 'contain' }}
                 />
-                {previewReconnecting && (
+                {!previewUrl && (
                   <div role="status" aria-live="polite" style={{ minHeight: 240, display: 'grid', placeItems: 'center', color: '#cbbf9a', fontSize: 14 }}>
-                    Reconnecting camera…
+                    {previewError || 'Waiting for camera…'}
                   </div>
                 )}
               </div>
+              {previewUrl && previewError && (
+                <div role="status" aria-live="polite" style={{ marginTop: 6, color: '#cbbf9a', fontSize: 12 }}>
+                  {previewError}
+                </div>
+              )}
               {snapshot.scanWarning && (
                 <div role="alert" style={{
                   marginTop: 10,
@@ -1328,7 +1394,7 @@ export function TabletopKioskOverlay({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, gap: 8 }}>
                 <button
                   type="button"
-                  onClick={() => { void resetTabletopScanner(); }}
+                  onClick={resetScannerAndRefresh}
                   style={buttonStyle}
                 >
                   Reset Cam (R)
@@ -1672,7 +1738,7 @@ export function TabletopKioskOverlay({
                 </select>
                 <button
                   type="button"
-                  onClick={() => { void resetTabletopScanner(); }}
+                  onClick={resetScannerAndRefresh}
                   style={{ ...buttonStyle, padding: '5px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
                 >
                   Reset Cam

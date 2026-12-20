@@ -246,41 +246,33 @@ All custom tabletop logic is isolated in `src/tabletop/`. Minimal hooks in upstr
 | `src/online/localClient.ts` | `applyLocalAction` | Queues turn-recovery and single-card mid-turn draw prompts for targeted resync. |
 | `src/online/localClient.ts` | `resyncOpeningHand` | Resyncs opening or turn-recovery scans into the matching hands and persists the local save. |
 
----
+Overrides are opt-in (`tabletopOverrideQueue.enabled` defaults to `false`). Start the
+loopback scanner bridge with `npm run tabletop:bridge`. It accepts scanner events at
+`POST /api/scan`, drains queued events at `GET /api/scans`, and reports health at
+`GET /api/health`. The browser polls `/api/scans` once per second and synchronizes its
+active guided prompt through `POST /api/prompt`; the scanner reads it from
+`GET /api/prompt`. The opening-hand wizard guides AI Character, AI Strategy, human
+Character, and human Strategy scans in order, then resyncs the local opening hand.
+After each new turn, the same AI Character, AI Strategy, Free Peoples Character, and
+Free Peoples Strategy scan order is queued and only those turn's
+recovery draws are swapped into the hands. Mid-turn draws get a single side/deck
+scan prompt and swap only the placeholder card added by that action.
+Recover scans for cards discarded by the hand-limit choice are treated as stale,
+not swapped back into the hand, and their queued overrides are pruned. Event-card
+scan IDs are accepted only once per game; starting a new game resets that guard.
+AI card names and ids remain hidden until an AI card is actually played, when its slot
+callout is shown; unplayed AI cards stay opaque. Manual FP/AI draw scans, action dice,
+Hunt rolls/tiles, and Combat dice remain available;
+unmatched override queue entries are retained for a later matching engine call.
+Physical Action and Combat dice can be toggled separately for humans and the AI;
+both default to physical for humans and digital for the AI. Enabled roll prompts
+collect the Action die faces or Combat d6 results. Action submissions replace the
+current Action Dice pool (including Shadow's Hunt-box Eye count); Combat prompts pause
+the triggering action, then replay it from its pre-action snapshot so the entered dice
+are used in that battle immediately.
 
-## 7. Troubleshooting & Dev / Testing Notes
-
-### Common Issues & Fixes
-
-1. **Camera Feed Shows "Reconnecting camera…"**:
-   - Verify `webcam_scanner.py` is running and accessible at `http://127.0.0.1:8766/stream`.
-   - Ensure another application (Zoom, Teams, Camera app) is not holding an exclusive lock on the webcam.
-   - If using multiple cameras, verify `CAMERA_INDEX` in `scanner/webcam_scanner.py` matches your overhead webcam index.
-2. **Bridge Shows "disconnected" (Red Dot)**:
-   - Ensure `npm run tabletop:bridge` is running on port 8765. Check console for port collisions.
-3. **Voice Recognition Fails or Shows Error**:
-   - Ensure you are using Chrome, Edge, or a Chromium browser supporting the Web Speech API.
-   - Confirm microphone permissions are granted for `http://localhost:5173`.
-   - Verify the microphone is set as the default recording device in Windows Sound settings.
-4. **Card Fails to Scan**:
-   - Ensure good lighting without intense glare on glossy card sleeves.
-   - Confirm `scanner/data/orb_index.pkl` exists. Rebuild it using `python scanner/build_card_index.py` if needed.
-   - Press <kbd>R</kbd> or click **Reset Cam** if a card was previously locked or registered as a duplicate.
-
-### Dev & Testing Commands
-
-- **Typecheck**:
-  ```bash
-  npm run typecheck
-  ```
-  Runs `tsc --noEmit -p tsconfig.typecheck.json` across all TypeScript source files including `src/tabletop/`.
-- **Tabletop Voice & Command Unit Tests**:
-  ```bash
-  npx vitest run src/tabletop/parseVoiceCommand.test.ts
-  ```
-  Runs Vitest unit tests covering phrase normalization, STT aliases, command priority tiers, and dice parsing.
-- **Engine Verification & Audit Probes**:
-  ```bash
-  npm test
-  ```
-  Runs the full suite of layout audits, board overlay checks, and engine rules probes.
+Before starting the webcam scanner, generate the local event-card crops and ORB index
+from the app's card catalog with
+`python scripts/crop_event_cards.py && python scanner/build_card_index.py`.
+The card images and generated `scanner/data/orb_index.pkl` are local-only and
+ignored by git.

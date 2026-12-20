@@ -13,11 +13,10 @@ import cv2
 import numpy as np
 import winsound
 
-INDEX_PATH = "data/orb_index.pkl"
-ID_MAP_PATH = "data/id_map.json"
-EVENTS_LOG_PATH = Path("data/scan_events.jsonl")
+SCANNER_DIR = Path(__file__).resolve().parent
+INDEX_PATH = SCANNER_DIR / "data" / "orb_index.pkl"
+EVENTS_LOG_PATH = SCANNER_DIR / "data" / "scan_events.jsonl"
 
-REVIEW_API = "http://127.0.0.1:8765/api/latest_scan"
 ENGINE_API = "http://127.0.0.1:8765/api/scan"
 PROMPT_API = "http://127.0.0.1:8765/api/prompt"
 
@@ -32,7 +31,6 @@ PROMPT_POLL_INTERVAL = 0.5  # Seconds between /api/prompt polls
 
 MODE_AI_DRAW = "ai_draw"
 MODE_PUBLIC_PLAY = "public_play"
-MODE_REVIEW = "review"
 STREAM_ADDRESS = ("127.0.0.1", 8766)
 STREAM_FPS = 18
 
@@ -56,14 +54,6 @@ def play_ping(freq=1200, duration=200):
 def play_error_ping(capture_beep):
     capture_beep.join()
     play_ping(220, 450)
-
-
-def load_id_map():
-    path = Path(ID_MAP_PATH)
-    if not path.exists():
-        raise RuntimeError(f"Missing {ID_MAP_PATH}. Run build_id_map.py first.")
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 def response_error(response_body):
@@ -143,12 +133,11 @@ def append_event(event):
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def emit_scan(mode, card_id, card_name, score, id_map, ai_draw_count, used_card_ids):
-    mapped = id_map.get(str(card_id))
-    scanner_id = str(card_id)
-    capture_freq, capture_duration = (1200, 200) if mode == MODE_REVIEW else (
-        (880, 200) if mode == MODE_AI_DRAW else (1000, 200)
-    )
+def emit_scan(mode, best_entry, score, ai_draw_count, used_card_ids):
+    scanner_id = best_entry["id"]
+    engine_id = best_entry["id"]
+    engine_kind = best_entry.get("kind", "event")
+    capture_freq, capture_duration = (880, 200) if mode == MODE_AI_DRAW else (1000, 200)
     capture_beep = play_ping(capture_freq, capture_duration)
 
     if scanner_id in used_card_ids:
@@ -156,26 +145,11 @@ def emit_scan(mode, card_id, card_name, score, id_map, ai_draw_count, used_card_
         play_error_ping(capture_beep)
         return ai_draw_count
 
-    if mode == MODE_REVIEW:
-        ok, error = post_json(REVIEW_API, {"id": card_id, "score": int(score)})
-        if not ok:
-            print(f"REVIEW REJECTED: {error}")
-            play_error_ping(capture_beep)
-            return ai_draw_count
-        used_card_ids.add(scanner_id)
-        print(f"[REVIEW] Locked #{card_id} {card_name} (inliers: {score})")
-        return ai_draw_count
-
-    if not mapped:
-        print(f"[{mode.upper()}] WARNING: Card #{card_id} missing from id_map.json")
-        play_error_ping(capture_beep)
-        return ai_draw_count
-
     event = {
         "mode": mode,
-        "scanner_id": str(card_id),
-        "engine_id": mapped["engine_id"],
-        "engine_kind": mapped["engine_kind"],
+        "scanner_id": scanner_id,
+        "engine_id": engine_id,
+        "engine_kind": engine_kind,
         "score": int(score),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -192,9 +166,9 @@ def emit_scan(mode, card_id, card_name, score, id_map, ai_draw_count, used_card_
     if mode == MODE_AI_DRAW:
         ai_draw_count += 1
         # Blind log: never print card name or IDs in ai_draw mode
-        print(f"[AI DRAW] Recorded draw #{ai_draw_count} ({mapped['engine_kind']})")
+        print(f"[AI DRAW] Recorded draw #{ai_draw_count} ({engine_kind})")
     else:
-        print(f"[PUBLIC PLAY] #{card_id} {card_name} -> {mapped['engine_id']} (inliers: {score})")
+        print(f"[PUBLIC PLAY] #{scanner_id} {best_entry['name']} -> {engine_id} (inliers: {score})")
 
     return ai_draw_count
 
@@ -204,24 +178,46 @@ def create_stream_handler(frame_state, frame_condition, stop_event):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
-            if self.path.partition("?")[0] != "/stream":
+            path = self.path.partition("?")[0]
+            if path == "/snapshot":
+                with frame_condition:
+                    jpeg = frame_state["jpeg"]
+
+                self.send_response(200 if jpeg is not None else 204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate, max-age=0",
+                )
+                if jpeg is not None:
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(jpeg)))
+                self.end_headers()
+                if jpeg is not None:
+                    try:
+                        self.wfile.write(jpeg)
+                    except OSError:
+                        pass
+                return
+
+            if path != "/stream":
                 self.send_error(404)
                 return
 
-            self.send_response(200)
-            self.send_header(
-                "Content-Type",
-                "multipart/x-mixed-replace; boundary=frame",
-            )
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            sequence = 0
-            frame_interval = 1.0 / STREAM_FPS
-            last_sent = 0.0
             try:
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type",
+                    "multipart/x-mixed-replace; boundary=frame",
+                )
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                sequence = 0
+                frame_interval = 1.0 / STREAM_FPS
+                last_sent = 0.0
                 while not stop_event.is_set():
                     with frame_condition:
                         frame_condition.wait_for(
@@ -279,7 +275,6 @@ def main():
             "Add '\"points\": [kp_i.pt for kp_i in kp],' to build_card_index.py and re-run it."
         )
 
-    id_map = load_id_map()
     orb = cv2.ORB_create(nfeatures=MAX_FRAME_FEATURES)
     bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
 
@@ -322,7 +317,7 @@ def main():
         print("Webcam scanner running.")
         print(f"  MJPEG stream: http://{STREAM_ADDRESS[0]}:{STREAM_ADDRESS[1]}/stream")
         print("  Auto-follows bridge prompts from GET /api/prompt when active.")
-        print("  [1] ai_draw (blind)   [2] public_play (open)   [3] review")
+        print("  [1] ai_draw (blind)   [2] public_play (open)")
         print("  [r] start a new scan session   [q] quit")
         if args.headless:
             print("  Headless mode: press Ctrl+C to quit; keyboard controls are disabled.")
@@ -413,10 +408,8 @@ def main():
                     if best_card["id"] != last_pushed_id:
                         ai_draw_count = emit_scan(
                             mode,
-                            best_card["id"],
-                            best_card["name"],
+                            best_card,
                             best_inliers,
-                            id_map,
                             ai_draw_count,
                             used_card_ids,
                         )
@@ -461,13 +454,18 @@ def main():
             cv2.putText(display, header, (14, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(display, status, (14, y_offset + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
 
-            encoded, jpeg = cv2.imencode(
-                ".jpg",
-                display,
-                [cv2.IMWRITE_JPEG_QUALITY, 80],
-            )
+            try:
+                encoded, jpeg = cv2.imencode(
+                    ".jpg",
+                    display,
+                    [cv2.IMWRITE_JPEG_QUALITY, 80],
+                )
+            except cv2.error as error:
+                print(f"MJPEG frame encoding failed: {type(error).__name__}")
+                continue
             if not encoded:
-                raise RuntimeError("Could not JPEG-encode the webcam display frame")
+                print("MJPEG frame encoding failed.")
+                continue
             with frame_condition:
                 frame_state["jpeg"] = jpeg.tobytes()
                 frame_state["sequence"] += 1
@@ -494,10 +492,6 @@ def main():
                     mode = MODE_PUBLIC_PLAY
                     last_pushed_id = None
                     print("Switched to mode: public_play (open)")
-                elif key == ord("3"):
-                    mode = MODE_REVIEW
-                    last_pushed_id = None
-                    print("Switched to mode: review")
     finally:
         stop_event.set()
         with frame_condition:
