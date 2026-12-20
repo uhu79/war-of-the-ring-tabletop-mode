@@ -42,3 +42,9 @@ collect the Action die faces or Combat d6 results. Action submissions replace th
 current Action Dice pool (including Shadow's Hunt-box Eye count); Combat prompts pause
 the triggering action, then replay it from its pre-action snapshot so the entered dice
 are used in that battle immediately.
+
+Before starting the webcam scanner, generate the local event-card crops and ORB index
+from the app's card catalog with
+`python scripts/crop_event_cards.py && python scanner/build_card_index.py`.
+The card images and generated `scanner/data/orb_index.pkl` are local-only and
+ignored by git.

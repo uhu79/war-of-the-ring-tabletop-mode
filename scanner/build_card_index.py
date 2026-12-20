@@ -1,27 +1,30 @@
 import json
-import os
 import pickle
+from pathlib import Path
+
 import cv2
 
-DB_PATH = "data/cards_db.json"
-OUT_PATH = "data/orb_index.pkl"
+ROOT = Path(__file__).resolve().parent.parent
+CARDS_PATH = ROOT / "assets" / "event-cards.json"
+CROPS_PATH = ROOT / "tmp_cards" / "event"
+OUT_PATH = Path(__file__).resolve().parent / "data" / "orb_index.pkl"
 MAX_FEATURES = 1200
 
 
 def main():
-    with open(DB_PATH, "r", encoding="utf-8") as f:
-        cards = json.load(f)
+    with open(CARDS_PATH, "r", encoding="utf-8") as f:
+        cards = json.load(f)["cards"]
 
     orb = cv2.ORB_create(nfeatures=MAX_FEATURES)
     index = []
 
     for c in cards:
-        path = c["file"]
-        if not os.path.exists(path):
+        path = CROPS_PATH / f"{c['id']}.png"
+        if not path.exists():
             print(f"MISSING: {path}")
             continue
 
-        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
         if img is None:
             print(f"UNREADABLE: {path}")
             continue
@@ -40,11 +43,12 @@ def main():
         index.append({
             "id": c["id"],
             "name": c["name"],
+            "kind": "event",
             "points": [kp_i.pt for kp_i in kp],
             "descriptors": des,
         })
 
-    os.makedirs("data", exist_ok=True)
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT_PATH, "wb") as f:
         pickle.dump(index, f)
 
