@@ -1,3 +1,12 @@
+# War of the Ring — Tabletop Mode Fork
+
+This fork adds **Tabletop Mode**: a hybrid physical-digital integration using a webcam card scanner, loopback bridge, and hands-free voice control so you can play with real components against the solo AI.
+
+- **Setup, voice commands & screenshots:** [src/tabletop/README.md](src/tabletop/README.md)
+- **Latest release:** [Tabletop Mode v0.1.0](https://github.com/uhu79/war-of-the-ring/releases/latest)
+
+---
+
 # War of the Ring — Digital Port (unofficial, fan-made)
 
 An unofficial, non-commercial fan adaptation of **War of the Ring, Second
