@@ -8,10 +8,17 @@ Tabletop Mode is a hybrid physical-digital integration for *War of the Ring (2nd
 
 To get the card scanner and tabletop mode working, run these **2 commands**:
 
-1. **Build the local card index** (one-time setup; crops event cards and generates the ORB feature index in `scanner/data/orb_index.pkl`):
-   ```bash
-   python scripts/crop_event_cards.py && python scanner/build_card_index.py
-   ```
+1. **Build the local card index** (one-time setup; crops event cards and generates `scanner/data/orb_index.pkl`):
+
+   First time on Python? Install the dependencies first:
+   `pip install pillow opencv-python numpy`
+   (or `python -m pip install pillow opencv-python numpy`)
+
+   Bash / PowerShell 7+:
+   `python scripts/crop_event_cards.py && python scanner/build_card_index.py`
+
+   Windows PowerShell 5.1 (&& isn't supported; use ;):
+   `python scripts/crop_event_cards.py; python scanner/build_card_index.py`
 
 2. **Launch all tabletop services** (concurrently starts the Vite web app on port 5173, the Node.js bridge on port 8765, and the Python webcam scanner on port 8766):
    ```bash
@@ -91,9 +98,11 @@ Tabletop Mode decouples physical play from digital accounting through a lightwei
 ### Prerequisites
 
 1. **Node.js 18+** & npm.
-2. **Python 3.10+** with OpenCV, NumPy, and PyAudio/winsound (Windows).
-3. A connected USB/integrated webcam pointing down at your card scanning area.
-4. Pre-built card index in `scanner/data/orb_index.pkl` built by `python scripts/crop_event_cards.py && python scanner/build_card_index.py`.
+2. Python 3.10+ with pillow, opencv-python, numpy, and PyAudio/winsound (Windows) — install via `pip install pillow opencv-python numpy`.
+3. A connected USB/integrated webcam pointing down at your card scanning area (holding the camera into your camera also works fine by the way).
+4. Pre-built card index in `scanner/data/orb_index.pkl`:
+   Bash / PowerShell 7+: `python scripts/crop_event_cards.py && python scanner/build_card_index.py`
+   Windows PowerShell 5.1: `python scripts/crop_event_cards.py; python scanner/build_card_index.py`
 
 ### Running the Services
 
