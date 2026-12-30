@@ -39,6 +39,8 @@ import {
   queueCombatRoll,
   queueHuntRoll,
   queueHuntTile,
+  queueRngDice,
+  queueRngPick,
   setPhysicalDiceConfig as savePhysicalDiceConfig,
   type OpeningHandResyncResult,
 } from './overrides';
@@ -658,7 +660,9 @@ export function TabletopKioskOverlay({
 
   useEffect(() => {
     if (activePrompt?.kind === 'roll_action_dice') setActionRollEntry([]);
-    if (activePrompt?.kind === 'roll_combat_dice') setCombatRollEntry('');
+    if (activePrompt?.kind === 'roll_combat_dice' || activePrompt?.kind === 'roll_generic_dice') {
+      setCombatRollEntry('');
+    }
     setError('');
   }, [activePrompt?.id, activePrompt?.kind]);
 
@@ -1577,6 +1581,85 @@ export function TabletopKioskOverlay({
               </div>
             </div>
           )}
+          {activePrompt.kind === 'roll_generic_dice' && (
+            <div role="status">
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
+                {activePrompt.event === 'combatCardDice' ? 'Combat Card Dice' : 'Event Card Dice'}
+                {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
+              </div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+                {activePrompt.label}
+              </div>
+              <input
+                autoFocus
+                aria-label="Physical die results"
+                value={combatRollEntry}
+                onChange={(event) => setCombatRollEntry(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  queue(() => {
+                    const dice = parseD6(combatRollEntry);
+                    if (dice.length !== activePrompt.count) {
+                      throw new Error(`Enter exactly ${activePrompt.count} die results.`);
+                    }
+                    queueRngDice(dice);
+                    advancePrompt();
+                  });
+                }}
+                placeholder={`Enter ${activePrompt.count} comma-separated d6 result${activePrompt.count === 1 ? '' : 's'} (e.g. 1, 4, 6)`}
+                style={{ ...inputStyle, fontSize: 15, padding: '10px 12px' }}
+              />
+              {error && <div role="alert" style={{ marginTop: 8, color: '#ff9b9b', fontSize: 13 }}>{error}</div>}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
+                <button
+                  type="button"
+                  onClick={() => queue(() => {
+                    const dice = parseD6(combatRollEntry);
+                    if (dice.length !== activePrompt.count) {
+                      throw new Error(`Enter exactly ${activePrompt.count} die results.`);
+                    }
+                    queueRngDice(dice);
+                    advancePrompt();
+                  })}
+                  style={primaryButtonStyle}
+                >
+                  Submit
+                </button>
+              </div>
+            </div>
+          )}
+          {activePrompt.kind === 'pick_random' && (
+            <div role="status">
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#e6b85a', marginBottom: 6 }}>
+                {activePrompt.event === 'randomCompanion' ? 'Physical Companion Draw' : 'Physical Random Card Discard'}
+                {promptQueueCount > 0 ? ` · +${promptQueueCount} more queued` : ''}
+              </div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 14, lineHeight: 1.35 }}>
+                {activePrompt.label}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {activePrompt.options.map((option) => {
+                  const displayLabel = activePrompt.event === 'randomCompanion'
+                    ? charName(option)
+                    : (EVENT_BY_ID[option]?.name ?? cardName(option));
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      onClick={() => queue(() => {
+                        queueRngPick(option);
+                        advancePrompt();
+                      })}
+                      style={{ ...primaryButtonStyle, padding: '10px 14px', fontSize: 14 }}
+                    >
+                      {displayLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              {error && <div role="alert" style={{ marginTop: 8, color: '#ff9b9b', fontSize: 13 }}>{error}</div>}
+            </div>
+          )}          
         </div>
       </div>
     );

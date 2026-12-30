@@ -42,7 +42,23 @@ export interface RollCombatDicePrompt {
   label: string;
 }
 
-export type TabletopPrompt = ScanCardPrompt | AiPlayedSlotPrompt | RollActionDicePrompt | RollCombatDicePrompt;
+export interface RollGenericDicePrompt {
+  id: string;
+  kind: 'roll_generic_dice';
+  event: 'eventDice' | 'combatCardDice';
+  count: number;
+  label: string;
+}
+
+export interface PickRandomPrompt {
+  id: string;
+  kind: 'pick_random';
+  event: 'randomCompanion' | 'randomCard';
+  options: string[];
+  label: string;
+}
+
+export type TabletopPrompt = ScanCardPrompt | AiPlayedSlotPrompt | RollActionDicePrompt | RollCombatDicePrompt | RollGenericDicePrompt | PickRandomPrompt;
 
 const promptQueue: TabletopPrompt[] = [];
 const seenPromptIds = new Set<string>();
@@ -79,6 +95,28 @@ export function setPromptClearHandler(handler: (() => void) | null): void {
 export function subscribePrompts(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function buildRollGenericDicePrompt(
+  event: 'eventDice' | 'combatCardDice',
+  count: number,
+  id: string,
+): RollGenericDicePrompt {
+  const label = event === 'combatCardDice'
+    ? `Combat Card — Roll ${count} physical d6`
+    : `Event Card — Roll ${count} physical d6`;
+  return { id, kind: 'roll_generic_dice', event, count, label };
+}
+
+export function buildPickRandomPrompt(
+  event: 'randomCompanion' | 'randomCard',
+  options: string[],
+  id: string,
+): PickRandomPrompt {
+  const label = event === 'randomCompanion'
+    ? 'Draw 1 physical Companion token at random — which one did you draw?'
+    : 'AI forces 1 random card discard — which card did you draw physically?';
+  return { id, kind: 'pick_random', event, options, label };
 }
 
 export function setPromptQueue(prompts: TabletopPrompt[]): void {

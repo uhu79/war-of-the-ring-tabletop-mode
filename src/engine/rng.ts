@@ -33,6 +33,14 @@ export type RandomEvent =
   /** A card taken from a hand at random. */
   | 'randomCard';
 
+export type RngInterceptor = (event: RandomEvent, rng: Rng) => Rng;
+
+let rngInterceptor: RngInterceptor | null = null;
+
+export function setRngInterceptor(interceptor: RngInterceptor | null): void {
+  rngInterceptor = interceptor;
+}
+
 export function withRng<T>(state: GameState, _event: RandomEvent, body: (rng: Rng) => T): T {
   const rng = Rng.fromState(state.rngState);
   const result = body(rng);

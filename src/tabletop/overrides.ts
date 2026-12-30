@@ -7,6 +7,100 @@ import {
   getActivePrompt,
   getPendingAiPlayedCardIds,
 } from './prompts';
+import { setRngInterceptor, type RandomEvent } from '../engine/rng';
+import type { Rng } from 'digital-boardgame-framework';
+
+export type PendingRngRequest =
+  | { kind: 'dice'; event: 'eventDice' | 'combatCardDice'; count: number }
+  | { kind: 'pick'; event: 'randomCompanion' | 'randomCard'; options: string[] };
+
+const rngDiceQueue: number[] = [];
+const rngPickQueue: string[] = [];
+let capturingRngRequests = false;
+let capturedRngRequests: PendingRngRequest[] = [];
+
+export function queueRngDice(dice: readonly number[]): void {
+  if (!isD6(dice)) throw new Error('Dice must be values from 1 to 6.');
+  rngDiceQueue.push(...dice);
+}
+
+export function queueRngPick(value: string): void {
+  if (!value) throw new Error('Pick value cannot be empty.');
+  rngPickQueue.push(value);
+}
+
+export function beginRngCapture(): void {
+  capturingRngRequests = true;
+  capturedRngRequests = [];
+}
+
+export function endRngCapture(): PendingRngRequest[] {
+  capturingRngRequests = false;
+  const out = capturedRngRequests;
+  capturedRngRequests = [];
+  return out;
+}
+
+function recordDiceRequest(event: 'eventDice' | 'combatCardDice'): void {
+  const last = capturedRngRequests[capturedRngRequests.length - 1];
+  if (last && last.kind === 'dice' && last.event === event) {
+    last.count++;
+  } else {
+    capturedRngRequests.push({ kind: 'dice', event, count: 1 });
+  }
+}
+
+export function installTabletopRngInterceptor(): void {
+  setRngInterceptor((event: RandomEvent, baseRng: Rng): Rng => {
+    if (!tabletopOverrideQueue.enabled) return baseRng;
+
+    if (event === 'eventDice' || event === 'combatCardDice') {
+      return new Proxy(baseRng, {
+        get(target, prop, receiver) {
+          if (prop === 'rollDie') {
+            return (sides: number): number => {
+              if (sides === 6 && rngDiceQueue.length > 0) {
+                return rngDiceQueue.shift()!;
+              }
+              if (capturingRngRequests && sides === 6) {
+                recordDiceRequest(event);
+              }
+              return target.rollDie(sides);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+
+    if (event === 'randomCompanion' || event === 'randomCard') {
+      return new Proxy(baseRng, {
+        get(target, prop, receiver) {
+          if (prop === 'pick') {
+            return <T>(arr: readonly T[]): T => {
+              if (rngPickQueue.length > 0) {
+                const wanted = rngPickQueue.shift()!;
+                const match = arr.find((item) => String(item) === wanted);
+                if (match !== undefined) return match;
+              }
+              if (capturingRngRequests && arr.length > 0) {
+                capturedRngRequests.push({
+                  kind: 'pick',
+                  event,
+                  options: arr.map((item) => String(item)),
+                });
+              }
+              return target.pick(arr);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+
+    return baseRng;
+  });
+}  
 
 export type TileRef = { std: number } | { spec: string };
 
@@ -45,7 +139,10 @@ export interface TabletopOverrideQueue {
 export type TabletopOverrideQueueSnapshot = Pick<
   TabletopOverrideQueue,
   'actionRolls' | 'huntTiles' | 'huntRolls' | 'combatRolls' | 'cardDraws'
->;
+> & {
+  rngDiceQueue: number[];
+  rngPickQueue: string[];
+};
 
 let physicalDiceConfig: PhysicalDiceConfig = {
   actionDice: { human: true, ai: false },
@@ -112,6 +209,8 @@ export function snapshotTabletopOverrideQueue(): TabletopOverrideQueueSnapshot {
       ...roll, dice: [...roll.dice], rerolls: [...roll.rerolls],
     })),
     cardDraws: tabletopOverrideQueue.cardDraws.map((draw) => ({ ...draw })),
+    rngDiceQueue: [...rngDiceQueue],
+    rngPickQueue: [...rngPickQueue],
   };
 }
 
@@ -121,6 +220,8 @@ export function restoreTabletopOverrideQueue(snapshot: TabletopOverrideQueueSnap
   tabletopOverrideQueue.huntRolls.splice(0, tabletopOverrideQueue.huntRolls.length, ...snapshot.huntRolls);
   tabletopOverrideQueue.combatRolls.splice(0, tabletopOverrideQueue.combatRolls.length, ...snapshot.combatRolls);
   tabletopOverrideQueue.cardDraws.splice(0, tabletopOverrideQueue.cardDraws.length, ...snapshot.cardDraws);
+  rngDiceQueue.splice(0, rngDiceQueue.length, ...snapshot.rngDiceQueue);
+  rngPickQueue.splice(0, rngPickQueue.length, ...snapshot.rngPickQueue);
 }
 
 /** Card ids are retained only as opaque slot identifiers; callers should display slot numbers, not card faces. */

@@ -65,6 +65,7 @@ const drawTotal = (s: GameState): number =>
 const fingerprint = (s: GameState): string => `${s.rngState}|${drawTotal(s)}`;
 
 export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mordor'; aiSide?: Side; resume?: LocalSave } = {}): GameClientApi {
+  installTabletopRngInterceptor();
   setPhysicalCombatRollQueuedHandler(null);
   setPromptClearHandler(null);
   clearPrompts();
@@ -314,6 +315,50 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     const beforeState = clone(state);
     const diceConfig = getPhysicalDiceConfig().combatDice;
     const hasPhysicalCombatDice = tabletopOverrideQueue.enabled && (diceConfig.human || diceConfig.ai);
+    if (tabletopOverrideQueue.enabled) {
+      const overrideSnapshot = snapshotTabletopOverrideQueue();
+      beginRngCapture();
+      const previewState = (() => {
+        try {
+          return wotrAdapter.applyAction(clone(beforeState), action, actor);
+        } finally {
+          restoreTabletopOverrideQueue(overrideSnapshot);
+        }
+      })();
+      const rngRequests = endRngCapture();
+      const missingCombat = hasPhysicalCombatDice
+        ? missingPhysicalCombatRolls(beforeState, previewState)
+        : [];
+
+      if (missingCombat.length > 0 || rngRequests.length > 0) {
+        pendingCombatReplay = {
+          beforeState,
+          action,
+          actor,
+          promptIds: new Set([
+            ...missingCombat.map((roll) => roll.id),
+            ...rngRequests.map((_, i) => `rng-${Date.now()}-${i}`),
+          ]),
+          aiHadCard: false,
+          marksBefore: resultMarks(beforeState),
+        };
+        state = beforeState;
+        for (const roll of missingCombat) {
+          queuedRollPromptIds.add(roll.id);
+          enqueuePrompt(buildRollCombatDicePrompt(roll.side, roll.count, roll.id));
+        }
+        rngRequests.forEach((req, i) => {
+          const promptId = [...pendingCombatReplay!.promptIds][missingCombat.length + i]!;
+          if (req.kind === 'dice') {
+            enqueuePrompt(buildRollGenericDicePrompt(req.event, req.count, promptId));
+          } else {
+            enqueuePrompt(buildPickRandomPrompt(req.event, req.options, promptId));
+          }
+        });
+        notifyStateListeners();
+        return false;
+      }
+    }
     if (hasPhysicalCombatDice) {
       const overrideSnapshot = snapshotTabletopOverrideQueue();
       const previewState = (() => {
