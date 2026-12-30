@@ -149,6 +149,10 @@ export function hasQueuedHandSyncWizard(): boolean {
     prompt.kind === 'scan_card' && (prompt.id.startsWith('opening-') || prompt.id.startsWith('recover-draw-')));
 }
 
+export function hasQueuedPrompt(predicate: (prompt: TabletopPrompt) => boolean): boolean {
+  return promptQueue.some(predicate);
+}
+
 export function advancePrompt(): TabletopPrompt | null {
   promptQueue.shift();
   publish();
@@ -158,9 +162,9 @@ export function advancePrompt(): TabletopPrompt | null {
 export function clearPrompts(): void {
   promptQueue.length = 0;
   seenPromptIds.clear();
+  aiPlayedSlotSeq = 0;
   clearHandler?.();
   publish();
-  let aiPlayedSlotSeq = 0;
 }
 
 export function buildOpeningHandPrompts(aiSide: Side): TabletopPrompt[] {
@@ -174,14 +178,25 @@ export function buildOpeningHandPrompts(aiSide: Side): TabletopPrompt[] {
   return steps;
 }
 
-export function buildRecoverDrawPrompts(aiSide: Side, turn: number): TabletopPrompt[] {
-  const steps: ScanCardPrompt[] = [
-    { id: `recover-draw-${turn}-ai-character`, kind: 'scan_card', side: aiSide, deck: 'character', blind: true, label: 'Scan 1 AI Character Event card (blind)', step: '1/4' },
-    { id: `recover-draw-${turn}-ai-strategy`, kind: 'scan_card', side: aiSide, deck: 'strategy', blind: true, label: 'Scan 1 AI Strategy Event card (blind)', step: '2/4' },
-    { id: `recover-draw-${turn}-fp-character`, kind: 'scan_card', side: 'fp', deck: 'character', blind: false, label: 'Scan 1 Free Peoples Character Event card', step: '3/4' },
-    { id: `recover-draw-${turn}-fp-strategy`, kind: 'scan_card', side: 'fp', deck: 'strategy', blind: false, label: 'Scan 1 Free Peoples Strategy Event card', step: '4/4' },
+export function buildRecoverDrawPrompts(
+  aiSide: Side,
+  turn: number,
+  drawnSlots?: ReadonlySet<string>,
+): TabletopPrompt[] {
+  const humanSide: Side = aiSide === 'fp' ? 'shadow' : 'fp';
+  const humanLabel = humanSide === 'fp' ? 'Free Peoples' : 'Shadow';
+  const humanTag = humanSide === 'fp' ? 'fp' : 'shadow';
+  const candidates: Omit<ScanCardPrompt, 'step'>[] = [
+    { id: `recover-draw-${turn}-ai-character`, kind: 'scan_card', side: aiSide, deck: 'character', blind: true, label: 'Scan 1 AI Character Event card (blind)' },
+    { id: `recover-draw-${turn}-ai-strategy`, kind: 'scan_card', side: aiSide, deck: 'strategy', blind: true, label: 'Scan 1 AI Strategy Event card (blind)' },
+    { id: `recover-draw-${turn}-${humanTag}-character`, kind: 'scan_card', side: humanSide, deck: 'character', blind: false, label: `Scan 1 ${humanLabel} Character Event card` },
+    { id: `recover-draw-${turn}-${humanTag}-strategy`, kind: 'scan_card', side: humanSide, deck: 'strategy', blind: false, label: `Scan 1 ${humanLabel} Strategy Event card` },
   ];
-  return steps;
+  const filtered = drawnSlots
+    ? candidates.filter((step) => drawnSlots.has(`${step.side}:${step.deck}`))
+    : candidates;
+  const total = filtered.length;
+  return filtered.map((step, idx) => ({ ...step, step: `${idx + 1}/${total}` }));
 }
 
 export function buildMidTurnDrawPrompt(side: Side, deck: Deck, id: string, blind: boolean): TabletopPrompt {

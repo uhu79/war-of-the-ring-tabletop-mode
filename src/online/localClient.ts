@@ -21,9 +21,12 @@ import { setTabletopBridgeGameId } from '../tabletop/bridgeClient';
 import {
   applyPendingDrawSwap,
   beginRngCapture,
+  drainConsumedPreQueuedDraws,
   endRngCapture,
   enqueueAiPlayedSlot,
+  flushCompletedDrawSwaps,
   installTabletopRngInterceptor,
+  setPendingDrawsCanceledHandler,
   setPhysicalActionRollApplier,
   setPhysicalCombatRollQueuedHandler,
   getPhysicalDiceConfig,
@@ -35,6 +38,7 @@ import {
   resyncRecoverDraws,
   pruneStaleDrawSwaps,
   resetTabletopCardTracking,
+  syncAiHandSlots,
   tabletopOverrideQueue,
 } from '../tabletop/overrides';
 import {
@@ -72,6 +76,7 @@ const fingerprint = (s: GameState): string => `${s.rngState}|${drawTotal(s)}`;
 export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mordor'; aiSide?: Side; resume?: LocalSave } = {}): GameClientApi {
   installTabletopRngInterceptor();
   setPhysicalCombatRollQueuedHandler(null);
+  setPendingDrawsCanceledHandler(null);
   setPromptClearHandler(null);
   clearPrompts();
   const resume = opts.resume ?? null;
@@ -84,6 +89,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
   if (!resume && opts.scenario === 'combat') state = applyCombatScenario(state);
   if (!resume && opts.scenario === 'mordor') state = applyMordorScenario(state);
   const aiSide = resume ? resume.aiSide : (opts.aiSide ?? null);  // the side the AI plays (null = hotseat)
+  if (resume && aiSide) syncAiHandSlots(state, aiSide, true);
   const human: Side = aiSide ? other(aiSide) : 'fp';
   // Dev scenarios are throwaway boards; a resumed game is not a NEW play, so neither
   // is beaconed or persisted.
@@ -266,6 +272,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
   const commitAppliedAction = (beforeState: GameState, afterState: GameState, action: WotrAction): void => {
     const previousTurn = beforeState.turn;
     const previousLogSeq = beforeState.log[beforeState.log.length - 1]?.seq ?? 0;
+    const preScannedDraws = drainConsumedPreQueuedDraws();
     const handsBefore = {
       fp: new Set(beforeState.cards.fp.hand),
       shadow: new Set(beforeState.cards.shadow.hand),
@@ -285,10 +292,15 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       }
     }
 
-    pruneStaleDrawSwaps(state, aiSide);
-    if (!tabletopOverrideQueue.enabled) return;
+    if (!tabletopOverrideQueue.enabled) {
+      pruneStaleDrawSwaps(state, aiSide);
+      return;
+    }
     enqueuePhysicalRollPrompts(state.log.filter((entry) => entry.seq > previousLogSeq));
-    if (!aiSide) return;
+    if (!aiSide) {
+      pruneStaleDrawSwaps(state, aiSide);
+      return;
+    }
     const turnAdvanced = state.turn > previousTurn;
     const recoverDrawIds = new Set<string>();
     if (turnAdvanced) {
@@ -301,7 +313,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
 
     for (const side of ['fp', 'shadow'] as Side[]) {
       for (const cardId of state.cards[side].hand) {
-        if (handsBefore[side].has(cardId) || recoverDrawIds.has(cardId)) continue;
+        if (handsBefore[side].has(cardId) || recoverDrawIds.has(cardId) || preScannedDraws.has(cardId)) continue;
         const card = EVENT_BY_ID[cardId];
         if (!card || (card.side === 'Shadow') !== (side === 'shadow')) continue;
         const deck = card.deck === 'Character' ? 'character' : 'strategy';
@@ -311,9 +323,10 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       }
     }
     if (turnAdvanced) {
-      rememberRecoverDraws(state, state.turn);
-      for (const prompt of buildRecoverDrawPrompts(aiSide, state.turn)) enqueuePrompt(prompt);
+      const drawnSlots = rememberRecoverDraws(state, state.turn, beforeState, preScannedDraws);
+      for (const prompt of buildRecoverDrawPrompts(aiSide, state.turn, drawnSlots)) enqueuePrompt(prompt);
     }
+    pruneStaleDrawSwaps(state, aiSide);
   };
 
   const applyLocalAction = (action: WotrAction, actor: Side): boolean => {
@@ -471,17 +484,37 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       }
     }
   });
+  let promptsJustCleared = false;
+  setPendingDrawsCanceledHandler(() => {
+    if (aiSide) syncAiHandSlots(state, aiSide, true);
+  });
   setPromptClearHandler(() => {
+    promptsJustCleared = true;
     pendingActionRolls.clear();
+    if (aiSide) syncAiHandSlots(state, aiSide);
     if (!pendingCombatReplay) return;
     pendingCombatReplay = null;
     notifyStateListeners();
   });
   subscribePrompts(() => {
-    if (tabletopOverrideQueue.enabled && getActivePrompt() === null && aiSide && wotrAdapter.currentActor(state) === aiSide) {
-      runAI();
-      notifyStateListeners();
+    const wasCleared = promptsJustCleared;
+    promptsJustCleared = false;
+    if (!tabletopOverrideQueue.enabled || !aiSide) return;
+    let changed = false;
+    if (!wasCleared && flushCompletedDrawSwaps(state, aiSide)) {
+      persistNow();
+      changed = true;
     }
+    if (getActivePrompt() === null && wotrAdapter.currentActor(state) === aiSide) {
+      const before = tailSeq();
+      runAI();
+      if (tailSeq() !== before) {
+        stampNow();
+        persistNow();
+      }
+      changed = true;
+    }
+    if (changed) notifyStateListeners();
   });
 
   const actionFaceNames: Record<DieFace, string> = {
@@ -650,6 +683,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
       history.pop();
       state = prev.state;
       aiHeld = false; // back before the action whose result held the AI
+      pruneStaleDrawSwaps(state, aiSide);
       // Record a foreknowledge undo on the (restored) log so it's visible that the
       // player re-decided after seeing a random outcome.
       // In hotseat the undoer is whoever is to act in the restored state, not the fixed

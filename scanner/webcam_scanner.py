@@ -14,6 +14,7 @@ import numpy as np
 import winsound
 
 SCANNER_DIR = Path(__file__).resolve().parent
+CARDS_PATH = SCANNER_DIR.parent / "assets" / "event-cards.json"
 INDEX_PATH = SCANNER_DIR / "data" / "orb_index.pkl"
 EVENTS_LOG_PATH = SCANNER_DIR / "data" / "scan_events.jsonl"
 
@@ -103,23 +104,57 @@ def post_json(url, payload_dict):
         return False, str(e)
 
 
+def load_card_meta():
+    meta = {}
+    try:
+        with open(CARDS_PATH, "r", encoding="utf-8") as f:
+            cards = json.load(f).get("cards", [])
+        for card in cards:
+            cid = card.get("id")
+            if not isinstance(cid, str):
+                continue
+            side = "shadow" if card.get("side") == "Shadow" else "fp"
+            deck = "character" if card.get("deck") == "Character" else "strategy"
+            meta[cid] = (side, deck)
+    except Exception:
+        pass
+    return meta
+
+
+def card_side_and_deck(card_id, card_meta):
+    if card_id in card_meta:
+        return card_meta[card_id]
+    side = "shadow" if card_id.startswith("sh-") else ("fp" if card_id.startswith("fp-") else None)
+    deck = "character" if "-char-" in card_id else ("strategy" if "-str-" in card_id else None)
+    return side, deck
+
+
 def fetch_prompt():
     try:
         with urllib.request.urlopen(PROMPT_API, timeout=0.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("prompt"), data.get("resetSeq")
+            return (
+                data.get("prompt"),
+                data.get("aiSide"),
+                data.get("resetSeq"),
+                data.get("releasedCards"),
+            )
     except Exception:
-        return None, None
+        return None, None, None, None
 
 
 def start_prompt_poller(shared_state, lock, stop_event):
     def _poll():
         while not stop_event.is_set():
-            prompt, reset_seq = fetch_prompt()
+            prompt, ai_side, reset_seq, released_cards = fetch_prompt()
             with lock:
                 shared_state["prompt"] = prompt
+                if ai_side in ("fp", "shadow") or ai_side is None:
+                    shared_state["ai_side"] = ai_side
                 if reset_seq is not None:
                     shared_state["reset_seq"] = reset_seq
+                if isinstance(released_cards, list):
+                    shared_state["released_cards"] = released_cards
             stop_event.wait(PROMPT_POLL_INTERVAL)
 
     t = threading.Thread(target=_poll, daemon=True)
@@ -133,14 +168,32 @@ def append_event(event):
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def emit_scan(mode, best_entry, score, ai_draw_count, used_card_ids, allow_duplicate=False):
+def emit_scan(
+    mode,
+    best_entry,
+    score,
+    ai_draw_count,
+    used_card_ids,
+    ai_draw_ids,
+    card_meta,
+    expected_side=None,
+    expected_deck=None,
+    allow_duplicate=False,
+    mismatch_played_id=None,
+):
     scanner_id = best_entry["id"]
     engine_id = best_entry["id"]
     engine_kind = best_entry.get("kind", "event")
     capture_freq, capture_duration = (880, 200) if mode == MODE_AI_DRAW else (1000, 200)
     capture_beep = play_ping(capture_freq, capture_duration)
 
-    if not allow_duplicate and scanner_id in used_card_ids:
+    card_side, card_deck = card_side_and_deck(scanner_id, card_meta)
+    wrong_type = (
+        (expected_side is not None and card_side != expected_side)
+        or (expected_deck is not None and card_deck != expected_deck)
+    )
+
+    if not wrong_type and not allow_duplicate and scanner_id in used_card_ids:
         msg = f"Duplicate: {best_entry['name']} already scanned" if mode != MODE_AI_DRAW else "Duplicate: card already scanned"
         print(f"Scan rejected: {msg}")
         play_error_ping(capture_beep)
@@ -156,16 +209,25 @@ def emit_scan(mode, best_entry, score, ai_draw_count, used_card_ids, allow_dupli
     }
 
     ok, error = post_json(ENGINE_API, event)
-    if not ok:
-        msg = "Rejected by bridge" if mode == MODE_AI_DRAW else f"Rejected: {error}"
+    if not ok or wrong_type:
+        detail = error or "Wrong card type for this step."
+        msg = "Rejected by bridge" if mode == MODE_AI_DRAW else f"Rejected: {detail}"
         print(msg)
         play_error_ping(capture_beep)
         return ai_draw_count, msg
 
     append_event(event)
-    used_card_ids.add(scanner_id)
+    if allow_duplicate:
+        if mismatch_played_id:
+            used_card_ids.discard(mismatch_played_id)
+            if mismatch_played_id in ai_draw_ids:
+                ai_draw_ids.discard(mismatch_played_id)
+                ai_draw_count = max(0, ai_draw_count - 1)
+    else:
+        used_card_ids.add(scanner_id)
 
-    if mode == MODE_AI_DRAW:
+    if mode == MODE_AI_DRAW and not allow_duplicate:
+        ai_draw_ids.add(scanner_id)
         ai_draw_count += 1
         print(f"[AI DRAW] Recorded draw #{ai_draw_count} ({engine_kind})")
     else:
@@ -286,16 +348,25 @@ def main():
     mode = MODE_AI_DRAW
     ai_draw_count = 0
     used_card_ids: set[str] = set()
+    ai_draw_ids: set[str] = set()
+    card_meta = load_card_meta()
     streak_id = None
     streak_count = 0
     empty_frames = 0
     last_pushed_id = None
     last_prompt_id = None
+    fulfilled_prompt_id = None
     last_reset_seq = None
+    last_release_seq = 0
     last_error_text = ""
     last_error_until = 0.0
 
-    shared_state = {"prompt": None, "reset_seq": None}
+    shared_state = {
+        "prompt": None,
+        "ai_side": None,
+        "reset_seq": None,
+        "released_cards": [],
+    }
     state_lock = threading.Lock()
     stop_event = threading.Event()
     start_prompt_poller(shared_state, state_lock, stop_event)
@@ -332,31 +403,61 @@ def main():
 
             with state_lock:
                 prompt = shared_state["prompt"]
+                ai_side = shared_state["ai_side"]
                 reset_seq = shared_state["reset_seq"]
+                released_cards = list(shared_state["released_cards"])
 
             if reset_seq is not None:
                 if last_reset_seq is None:
                     last_reset_seq = reset_seq
                 elif reset_seq != last_reset_seq:
                     last_reset_seq = reset_seq
+                    last_release_seq = 0
                     used_card_ids.clear()
+                    ai_draw_ids.clear()
                     last_pushed_id = None
                     streak_id = None
                     streak_count = 0
                     empty_frames = 0
                     ai_draw_count = 0
                     last_prompt_id = None
+                    fulfilled_prompt_id = None
                     print(f"Bridge reset (seq {reset_seq}): cleared previously used card IDs.")
+
+            for entry in released_cards:
+                if not isinstance(entry, dict):
+                    continue
+                seq = entry.get("seq")
+                cid = entry.get("cardId")
+                if isinstance(seq, int) and seq > last_release_seq:
+                    last_release_seq = seq
+                    if isinstance(cid, str):
+                        used_card_ids.discard(cid)
+                        if cid in ai_draw_ids:
+                            ai_draw_ids.discard(cid)
+                            ai_draw_count = max(0, ai_draw_count - 1)
 
             prompt_text = ""
             is_mismatch_fix = False
+            mismatch_played_id = None
+            expected_side = None
+            expected_deck = None
+            active_pid = None
             if isinstance(prompt, dict) and prompt.get("kind") == "scan_card":
                 pid = prompt.get("id")
+                active_pid = pid
                 step = prompt.get("step", "")
                 label = prompt.get("label", "")
                 prompt_text = f"{step} {label}".strip()
-                is_mismatch_fix = bool(prompt.get("mismatch"))
+                mismatch = prompt.get("mismatch")
+                is_mismatch_fix = bool(mismatch)
+                if isinstance(mismatch, dict) and isinstance(mismatch.get("playedId"), str):
+                    mismatch_played_id = mismatch["playedId"]
                 target_mode = MODE_AI_DRAW if prompt.get("blind") else MODE_PUBLIC_PLAY
+                if pid != fulfilled_prompt_id:
+                    expected_side = prompt.get("side") if prompt.get("side") in ("fp", "shadow") else None
+                    if not is_mismatch_fix and prompt.get("deck") in ("character", "strategy"):
+                        expected_deck = prompt.get("deck")
                 if pid != last_prompt_id:
                     last_prompt_id = pid
                     mode = target_mode
@@ -366,6 +467,8 @@ def main():
                     empty_frames = 0
             else:
                 last_prompt_id = None
+                if prompt is None and ai_side in ("fp", "shadow"):
+                    expected_side = ai_side if mode == MODE_AI_DRAW else ("shadow" if ai_side == "fp" else "fp")
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             kp_f, des_f = orb.detectAndCompute(gray, None)
@@ -417,13 +520,20 @@ def main():
                             best_inliers,
                             ai_draw_count,
                             used_card_ids,
+                            ai_draw_ids,
+                            card_meta,
+                            expected_side=expected_side,
+                            expected_deck=expected_deck,
                             allow_duplicate=is_mismatch_fix,
+                            mismatch_played_id=mismatch_played_id,
                         )
                         if scan_err:
                             last_error_text = scan_err
                             last_error_until = time.monotonic() + 5.0
                         else:
                             last_error_text = ""
+                            if active_pid is not None:
+                                fulfilled_prompt_id = active_pid
                         last_pushed_id = best_card["id"]
             else:
                 streak_id = None
@@ -462,8 +572,6 @@ def main():
             if prompt_text:
                 cv2.putText(display, f"PROMPT: {prompt_text}", (14, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (80, 220, 255), 2, cv2.LINE_AA)
                 y_offset += 30
-            if last_error_text and time.monotonic() < last_error_until:
-                cv2.putText(display, f"ERROR: {last_error_text}", (14, y_offset + 64), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (60, 60, 255), 2, cv2.LINE_AA)
             cv2.putText(display, header, (14, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(display, status, (14, y_offset + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
 
@@ -491,7 +599,9 @@ def main():
                     break
                 elif key == ord("r"):
                     used_card_ids.clear()
+                    ai_draw_ids.clear()
                     last_pushed_id = None
+                    fulfilled_prompt_id = None
                     streak_id = None
                     streak_count = 0
                     empty_frames = 0

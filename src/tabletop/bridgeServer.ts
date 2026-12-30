@@ -1,4 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { EVENT_BY_ID } from '../engine/data';
+import type { Deck, Side } from '../engine/types';
 import type { TabletopScanEvent } from './overrides';
 import type { TabletopPrompt } from './prompts';
 
@@ -7,9 +9,18 @@ const PORT = 8765;
 const MAX_BODY_BYTES = 16 * 1024;
 const scans: TabletopScanEvent[] = [];
 const scannedCardIds = new Set<string>();
+const recentReleases: Array<{ seq: number; cardId: string }> = [];
 let activePrompt: TabletopPrompt | null = null;
+let activeAiSide: Side | null = null;
 let activeGameId: string | null = null;
 let resetSeq = 0;
+let releaseSeq = 0;
+
+function releaseCardId(cardId: string): void {
+  scannedCardIds.delete(cardId);
+  recentReleases.push({ seq: ++releaseSeq, cardId });
+  if (recentReleases.length > 128) recentReleases.shift();
+}
 
 class BodyTooLargeError extends Error {}
 
@@ -57,8 +68,16 @@ function isScanEvent(value: unknown): value is TabletopScanEvent {
 function isTabletopPrompt(value: unknown): value is TabletopPrompt {
   if (!value || typeof value !== 'object') return false;
   const prompt = value as Record<string, unknown>;
-  if (typeof prompt.id !== 'string' || typeof prompt.label !== 'string'
-    || (prompt.step !== undefined && typeof prompt.step !== 'string')
+  if (typeof prompt.id !== 'string' || typeof prompt.label !== 'string') return false;
+  if (prompt.kind === 'roll_generic_dice') {
+    return (prompt.event === 'eventDice' || prompt.event === 'combatCardDice')
+      && typeof prompt.count === 'number' && Number.isInteger(prompt.count) && prompt.count >= 0;
+  }
+  if (prompt.kind === 'pick_random') {
+    return (prompt.event === 'randomCompanion' || prompt.event === 'randomCard')
+      && Array.isArray(prompt.options) && prompt.options.every((opt) => typeof opt === 'string');
+  }
+  if ((prompt.step !== undefined && typeof prompt.step !== 'string')
     || (prompt.side !== 'fp' && prompt.side !== 'shadow')) return false;
   if (prompt.kind === 'scan_card') {
     if ((prompt.deck !== 'character' && prompt.deck !== 'strategy') || typeof prompt.blind !== 'boolean') return false;
@@ -124,7 +143,13 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   if (request.method === 'GET' && path === '/api/prompt') {
-    sendJson(response, 200, { prompt: activePrompt, resetSeq });
+    sendJson(response, 200, {
+      prompt: activePrompt,
+      aiSide: activeAiSide,
+      resetSeq,
+      releaseSeq,
+      releasedCards: recentReleases,
+    });
     return;
   }
   if (request.method === 'POST' && path === '/api/prompt') {
@@ -148,17 +173,41 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       sendJson(response, 400, { error: 'Invalid prompt request' });
       return;
     }
-    const requestBody = body as { prompt: unknown; gameId?: unknown };
+    const requestBody = body as {
+      prompt: unknown;
+      gameId?: unknown;
+      aiSide?: unknown;
+      releaseCardIds?: unknown;
+    };
     if (requestBody.gameId !== undefined && requestBody.gameId !== null
       && (typeof requestBody.gameId !== 'string' || requestBody.gameId.length === 0)) {
       sendJson(response, 400, { error: 'Invalid game id' });
       return;
     }
+    if (requestBody.aiSide !== undefined && requestBody.aiSide !== null
+      && requestBody.aiSide !== 'fp' && requestBody.aiSide !== 'shadow') {
+      sendJson(response, 400, { error: 'Invalid aiSide' });
+      return;
+    }
+    if (requestBody.releaseCardIds !== undefined
+      && (!Array.isArray(requestBody.releaseCardIds)
+        || !requestBody.releaseCardIds.every((id) => typeof id === 'string'))) {
+      sendJson(response, 400, { error: 'Invalid releaseCardIds' });
+      return;
+    }
     if (typeof requestBody.gameId === 'string' && requestBody.gameId !== activeGameId) {
       activeGameId = requestBody.gameId;
       scannedCardIds.clear();
+      recentReleases.length = 0;
+      releaseSeq = 0;
       scans.length = 0;
       resetSeq += 1;
+    }
+    if (requestBody.aiSide !== undefined) {
+      activeAiSide = requestBody.aiSide;
+    }
+    if (Array.isArray(requestBody.releaseCardIds)) {
+      for (const id of requestBody.releaseCardIds) releaseCardId(id);
     }
     const prompt = requestBody.prompt;
     if (prompt !== null && !isTabletopPrompt(prompt)) {
@@ -195,11 +244,57 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return;
     }
     if (body.engine_kind === 'event') {
-      if (scannedCardIds.has(body.engine_id)) {
+      const card = EVENT_BY_ID[body.engine_id];
+      if (!card) {
+        sendJson(response, 422, { ok: false, error: 'Unrecognized Event card.' });
+        return;
+      }
+      const cardSide: Side = card.side === 'Shadow' ? 'shadow' : 'fp';
+      const cardDeck: Deck = card.deck === 'Character' ? 'character' : 'strategy';
+
+      if (scans.length === 0) {
+        if (activePrompt !== null) {
+          if (activePrompt.kind !== 'scan_card') {
+            sendJson(response, 409, { ok: false, error: 'No card scan expected right now.' });
+            return;
+          }
+          if (activePrompt.mismatch) {
+            if (cardSide !== activePrompt.side) {
+              scans.push(body);
+              sendJson(response, 422, { ok: false, error: 'Wrong card type for this step.' });
+              return;
+            }
+            releaseCardId(activePrompt.mismatch.playedId);
+            scans.push(body);
+            sendJson(response, 202, { ok: true });
+            return;
+          }
+          if (cardSide !== activePrompt.side || cardDeck !== activePrompt.deck) {
+            scans.push(body);
+            sendJson(response, 422, { ok: false, error: 'Wrong card type for this step.' });
+            return;
+          }
+        } else if (activeAiSide !== null) {
+          const expectedSide: Side = body.mode === 'ai_draw'
+            ? activeAiSide
+            : (activeAiSide === 'fp' ? 'shadow' : 'fp');
+          if (cardSide !== expectedSide) {
+            scans.push(body);
+            sendJson(response, 422, { ok: false, error: 'Wrong card type for this scan mode.' });
+            return;
+          }
+        }
+      }
+
+      const isFixPrompt = activePrompt?.kind === 'scan_card' && Boolean(activePrompt.mismatch);
+      if (!isFixPrompt && scannedCardIds.has(body.engine_id)) {
+        scans.push(body);
         sendJson(response, 409, { ok: false, error: 'duplicate_card' });
         return;
       }
-      scannedCardIds.add(body.engine_id);
+      if (!isFixPrompt) {
+        scannedCardIds.add(body.engine_id);
+      }
     }
     scans.push(body);
     sendJson(response, 202, { ok: true });
@@ -207,6 +302,8 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   }
   if (request.method === 'POST' && path === '/api/reset') {
     scannedCardIds.clear();
+    recentReleases.length = 0;
+    releaseSeq = 0;
     scans.length = 0;
     resetSeq += 1;
     sendJson(response, 200, { ok: true, resetSeq });

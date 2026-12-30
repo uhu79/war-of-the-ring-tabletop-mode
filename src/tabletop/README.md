@@ -295,9 +295,9 @@ All custom tabletop logic is isolated in `src/tabletop/`. Minimal hooks in upstr
 | `src/play/HuntPopup.tsx` | `HuntPopup` | Listens for `wotr-voice-confirm` event to dismiss hunt result popup via voice. |
 | `src/play/NoticePopup.tsx` | `NoticePopup` | Listens for `wotr-voice-confirm` event to dismiss / continue notice popup via voice. |
 | `src/play/TurnSummary.tsx` | `TurnSummary` | Listens for `wotr-voice-confirm` event to trigger mark all / continue via voice. |
-| `src/online/localClient.ts` | `commitAppliedAction` | Adds a blind-slot callout when an AI card is played or removed from hand. |
-| `src/online/localClient.ts` | `applyLocalAction` | Queues turn-recovery and single-card mid-turn draw prompts for targeted resync. |
-| `src/online/localClient.ts` | `resyncOpeningHand` | Resyncs opening or turn-recovery scans into the matching hands and persists the local save. |
+| `src/online/localClient.ts` | `commitAppliedAction` | Adds a blind-slot callout when an AI card is played or removed from hand, records mid-turn/recovery draw swaps, and prunes/syncs `aiHandSlots`. |
+| `src/online/localClient.ts` | `subscribePrompts` / `undo` | Flushes completed draw swaps before running AI turns and keeps `aiHandSlots` synced on prompt clear, resume, and undo. |
+| `src/online/localClient.ts` | `resyncOpeningHand` | Resyncs opening, mid-turn, or turn-recovery scans into the matching hands and persists the local save. |
 
 Overrides are opt-in (`tabletopOverrideQueue.enabled` defaults to `false`). Start the
 loopback scanner bridge with `npm run tabletop:bridge`. It accepts scanner events at

@@ -571,6 +571,44 @@ export function TabletopKioskOverlay({
     }
   }, [deviceSettings.speakerId]);
 
+  const prevScanWarningRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const warning = snapshot.scanWarning;
+    if (warning && warning !== prevScanWarningRef.current) {
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          if (
+            deviceSettings.speakerId &&
+            deviceSettings.speakerId !== 'default' &&
+            typeof (ctx as unknown as { setSinkId?: (id: string) => Promise<void> }).setSinkId === 'function'
+          ) {
+            void (ctx as unknown as { setSinkId: (id: string) => Promise<void> }).setSinkId(deviceSettings.speakerId).catch(() => {});
+          }
+          void ctx.resume().catch(() => {});
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(300, ctx.currentTime);
+          gain.gain.setValueAtTime(0.25, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.25);
+          setTimeout(() => {
+            void ctx.close().catch(() => {});
+          }, 350);
+        }
+      } catch (err) {
+        console.warn('Scan warning beep failed:', err);
+      }
+    }
+    prevScanWarningRef.current = warning;
+  }, [snapshot.scanWarning, deviceSettings.speakerId]);
+
   useEffect(() => {
     if (!settingsOpen) return;
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
@@ -1408,7 +1446,7 @@ export function TabletopKioskOverlay({
                   </button>
                 </div>
               )}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, gap: 8, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   onClick={resetScannerAndRefresh}
@@ -1416,22 +1454,50 @@ export function TabletopKioskOverlay({
                 >
                   Reset Cam (R)
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearPrompts();
-                    cancelPendingDrawSwaps();
-                    setWizardRunning(false);
-                    setRecoverWizardTurn(null);
-                    setMidDrawPrompt(null);
-                    setOpeningStatus(activePrompt.id.startsWith('mid-turn-draw-')
-                      ? 'Draw scan canceled'
-                      : 'Opening hand wizard canceled');
-                  }}
-                  style={buttonStyle}
-                >
-                  Cancel
-                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const isMidDraw = activePrompt.id.startsWith('mid-turn-draw-');
+                      const isRecoverDraw = /^recover-draw-(\d+)-/.test(activePrompt.id);
+                      const isOpening = !isMidDraw && !isRecoverDraw && view?.turn === 1;
+                      clearPrompts();
+                      cancelPendingDrawSwaps();
+                      setWizardRunning(false);
+                      setRecoverWizardTurn(null);
+                      setMidDrawPrompt(null);
+                      if (isOpening) {
+                        setShowOpeningIntro(true);
+                        setOpeningIntroDismissed(false);
+                      } else if (isRecoverDraw) {
+                        setOpeningStatus(`Returned from Turn ${activeRecoverTurn ?? view?.turn ?? ''} draw scan`);
+                        // Once Item 5's new-round announcement prompt is wired in,
+                        // replace this with setShowRoundIntro(true) so it goes straight back there.
+                      } else {
+                        setOpeningStatus('Returned from draw scan');
+                      }
+                    }}
+                    style={buttonStyle}
+                  >
+                    Go Back
+                  </button>
+                  {activePrompt.side !== aiSide && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearPrompts();
+                        cancelPendingDrawSwaps();
+                        setWizardRunning(false);
+                        setRecoverWizardTurn(null);
+                        setMidDrawPrompt(null);
+                        setOpeningStatus('Used digital draw');
+                      }}
+                      style={buttonStyle}
+                    >
+                      Use Digital Draw
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -2484,8 +2550,8 @@ function ModeBOverlay({
               candidate: {
                 id: `action-draw-${deck}`,
                 phrases: deck === 'character'
-                  ? ['draw character', 'draw character card']
-                  : ['draw strategy', 'draw strategy card'],
+                  ? ['draw character', 'draw character card', 'draw character event card']
+                  : ['draw strategy', 'draw strategy card', 'draw strategy event card'],
               },
               run: () => onSubmit(action),
             });

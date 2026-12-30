@@ -6,6 +6,7 @@ import {
   enqueuePrompt,
   getActivePrompt,
   getPendingAiPlayedCardIds,
+  hasQueuedPrompt,
 } from './prompts';
 import { setRngInterceptor, type RandomEvent } from '../engine/rng';
 import type { Rng } from 'digital-boardgame-framework';
@@ -142,6 +143,7 @@ export type TabletopOverrideQueueSnapshot = Pick<
 > & {
   rngDiceQueue: number[];
   rngPickQueue: string[];
+  consumedPreQueuedCardIds: string[];
 };
 
 let physicalDiceConfig: PhysicalDiceConfig = {
@@ -150,6 +152,8 @@ let physicalDiceConfig: PhysicalDiceConfig = {
 };
 let physicalActionRollApplier: PhysicalActionRollApplier | null = null;
 let physicalCombatRollQueuedHandler: PhysicalCombatRollQueuedHandler | null = null;
+let releasedCardIdsHandler: ((cardIds: readonly string[]) => void) | null = null;
+let pendingDrawsCanceledHandler: (() => void) | null = null;
 
 export interface OpeningHandResyncResult {
   synced: number;
@@ -159,6 +163,7 @@ export interface OpeningHandResyncResult {
 export interface ScanIngestResult {
   accepted: number;
   warning: string | null;
+  releasedCardIds: string[];
 }
 
 export const tabletopOverrideQueue: TabletopOverrideQueue = {
@@ -198,6 +203,19 @@ export function setPhysicalCombatRollQueuedHandler(handler: PhysicalCombatRollQu
   physicalCombatRollQueuedHandler = handler;
 }
 
+export function setReleasedCardIdsHandler(handler: ((cardIds: readonly string[]) => void) | null): void {
+  releasedCardIdsHandler = handler;
+}
+
+export function setPendingDrawsCanceledHandler(handler: (() => void) | null): void {
+  pendingDrawsCanceledHandler = handler;
+}
+
+function notifyReleasedCardIds(cardIds: readonly string[]): void {
+  if (cardIds.length === 0) return;
+  releasedCardIdsHandler?.(cardIds);
+}
+
 export function snapshotTabletopOverrideQueue(): TabletopOverrideQueueSnapshot {
   return {
     actionRolls: tabletopOverrideQueue.actionRolls.map((roll) => ({ ...roll, dice: [...roll.dice] })),
@@ -211,6 +229,7 @@ export function snapshotTabletopOverrideQueue(): TabletopOverrideQueueSnapshot {
     cardDraws: tabletopOverrideQueue.cardDraws.map((draw) => ({ ...draw })),
     rngDiceQueue: [...rngDiceQueue],
     rngPickQueue: [...rngPickQueue],
+    consumedPreQueuedCardIds: [...consumedPreQueuedCardIds],
   };
 }
 
@@ -222,28 +241,101 @@ export function restoreTabletopOverrideQueue(snapshot: TabletopOverrideQueueSnap
   tabletopOverrideQueue.cardDraws.splice(0, tabletopOverrideQueue.cardDraws.length, ...snapshot.cardDraws);
   rngDiceQueue.splice(0, rngDiceQueue.length, ...snapshot.rngDiceQueue);
   rngPickQueue.splice(0, rngPickQueue.length, ...snapshot.rngPickQueue);
+  consumedPreQueuedCardIds.clear();
+  for (const id of snapshot.consumedPreQueuedCardIds) consumedPreQueuedCardIds.add(id);
 }
 
 /** Card ids are retained only as opaque slot identifiers; callers should display slot numbers, not card faces. */
 export const aiHandSlots: string[] = [];
 const recoverDrawsByTurn = new Map<number, RecoverDraws>();
+const recoverExpectedCountByTurn = new Map<number, number>();
 const pendingDrawSwaps = new Map<string, PendingDrawSwap>();
 const staleDrawPromptIds = new Set<string>();
 const staleRecoverDrawSlotsByTurn = new Map<number, Set<string>>();
 const scannedCardIds = new Set<string>();
+const consumedPreQueuedCardIds = new Set<string>();
+const cachedMidDrawResults = new Map<string, OpeningHandResyncResult>();
+const cachedRecoverResults = new Map<number, OpeningHandResyncResult>();
+let cachedOpeningResult: OpeningHandResyncResult | null = null;
+let aiHandInitialized = false;
 
 export function resetTabletopCardTracking(): void {
   recoverDrawsByTurn.clear();
+  recoverExpectedCountByTurn.clear();
   pendingDrawSwaps.clear();
   staleDrawPromptIds.clear();
   staleRecoverDrawSlotsByTurn.clear();
   scannedCardIds.clear();
+  consumedPreQueuedCardIds.clear();
+  cachedMidDrawResults.clear();
+  cachedRecoverResults.clear();
+  cachedOpeningResult = null;
+  aiHandInitialized = false;
   tabletopOverrideQueue.cardDraws.length = 0;
   aiHandSlots.length = 0;
 }
 
+export function drainConsumedPreQueuedDraws(): Set<string> {
+  const drained = new Set(consumedPreQueuedCardIds);
+  consumedPreQueuedCardIds.clear();
+  return drained;
+}
+
 function recoverDrawPromptId(turn: number, side: Side, deck: Deck, aiSide: Side): string {
-  return `recover-draw-${turn}-${side === aiSide ? 'ai' : 'fp'}-${deck}`;
+  const humanTag = aiSide === 'fp' ? 'shadow' : 'fp';
+  return `recover-draw-${turn}-${side === aiSide ? 'ai' : humanTag}-${deck}`;
+}
+
+function getUnswappedAiPlaceholders(aiSide: Side): Set<string> {
+  const unswapped = new Set<string>();
+  for (const pending of pendingDrawSwaps.values()) {
+    if (pending.side === aiSide) unswapped.add(pending.placeholderId);
+  }
+  for (const draws of recoverDrawsByTurn.values()) {
+    const aiDraws = draws[aiSide];
+    if (!aiDraws) continue;
+    for (const deck of ['character', 'strategy'] as Deck[]) {
+      const drawnId = aiDraws[deck];
+      if (drawnId) unswapped.add(drawnId);
+    }
+  }
+  return unswapped;
+}
+
+function reconcileAiHandSlotsAgainstHand(
+  aiSide: Side,
+  actualHand: readonly string[],
+  populateUntracked: boolean,
+): void {
+  const actualHandSet = new Set(actualHand);
+  const unswapped = getUnswappedAiPlaceholders(aiSide);
+  const pendingPlayed = new Set(getPendingAiPlayedCardIds());
+  const openingWizardActive = !aiHandInitialized
+    && hasQueuedPrompt((prompt) => prompt.kind === 'scan_card' && prompt.id.startsWith('opening-'));
+
+  const seen = new Set<string>();
+  const nextSlots: string[] = [];
+  for (const cardId of aiHandSlots) {
+    if (seen.has(cardId)) continue;
+    if ((actualHandSet.has(cardId) && !unswapped.has(cardId)) || pendingPlayed.has(cardId)) {
+      seen.add(cardId);
+      nextSlots.push(cardId);
+    }
+  }
+  if (populateUntracked && !openingWizardActive) {
+    for (const cardId of actualHand) {
+      if (seen.has(cardId) || unswapped.has(cardId)) continue;
+      seen.add(cardId);
+      nextSlots.push(cardId);
+    }
+  }
+  aiHandSlots.splice(0, aiHandSlots.length, ...nextSlots);
+}
+
+export function syncAiHandSlots(state: GameState, aiSide: Side | null, markInitialized = false): void {
+  if (!aiSide) return;
+  if (markInitialized) aiHandInitialized = true;
+  reconcileAiHandSlotsAgainstHand(aiSide, state.cards[aiSide].hand, aiHandInitialized);
 }
 
 export function getAiHandSlotCount(): number {
@@ -266,13 +358,37 @@ export function enqueueAiPlayedSlot(
   if (!tabletopOverrideQueue.enabled) return false;
   const card = EVENT_BY_ID[cardId];
   if (!card) return false;
-  let slotIndex = aiHandSlots.indexOf(cardId);
-  if (slotIndex < 0 && handBefore) {
-    slotIndex = handBefore.indexOf(cardId);
+
+  if (handBefore) {
+    aiHandInitialized = true;
+    reconcileAiHandSlotsAgainstHand(side, handBefore, true);
+  }
+  const pendingPlayed = new Set(getPendingAiPlayedCardIds());
+  const unswapped = getUnswappedAiPlaceholders(side);
+  const effectiveSlots = aiHandSlots.filter((id) => !pendingPlayed.has(id));
+  const effectiveHand = handBefore
+    ? handBefore.filter((id) => !pendingPlayed.has(id) && !unswapped.has(id))
+    : effectiveSlots;
+  const fallbackHand = handBefore
+    ? handBefore.filter((id) => !pendingPlayed.has(id))
+    : effectiveSlots;
+
+  let slotIndex = effectiveSlots.indexOf(cardId);
+  if (slotIndex < 0) {
+    slotIndex = effectiveHand.indexOf(cardId);
+  }
+  if (slotIndex < 0) {
+    slotIndex = fallbackHand.indexOf(cardId);
   }
   if (slotIndex < 0) {
     slotIndex = 0;
   }
+  const actualHandLength = handBefore
+    ? (effectiveHand.length > 0 ? effectiveHand.length : fallbackHand.length)
+    : effectiveSlots.length;
+  const maxSlotIndex = Math.max(0, actualHandLength - 1);
+  slotIndex = Math.min(Math.max(0, slotIndex), maxSlotIndex);
+
   const deck = card.deck === 'Character' ? 'character' : 'strategy';
   enqueuePrompt(buildAiPlayedSlotPrompt(
     side,
@@ -393,11 +509,16 @@ export function takeCombatRoll(side: Side, count: number): { dice: number[]; rer
 
 export function queueCardDraw(side: Side, deck: Deck, cardId: string, promptId?: string): void {
   if (!cardId) throw new Error('Invalid tabletop Event card id');
+  if (promptId?.startsWith('opening-')) cachedOpeningResult = null;
+  if (promptId?.startsWith('mid-turn-draw-')) cachedMidDrawResults.delete(promptId);
+  const recoverMatch = promptId ? /^recover-draw-(\d+)-/.exec(promptId) : null;
+  if (recoverMatch) cachedRecoverResults.delete(Number(recoverMatch[1]));
   tabletopOverrideQueue.cardDraws.push({ side, deck, cardId, promptId });
 }
 
 export function recordPendingDrawSwap(promptId: string, side: Side, deck: Deck, placeholderId: string): void {
   if (!promptId || !placeholderId) throw new Error('Invalid tabletop draw swap');
+  cachedMidDrawResults.delete(promptId);
   pendingDrawSwaps.set(promptId, { side, deck, placeholderId });
 }
 
@@ -406,11 +527,20 @@ export function applyPendingDrawSwap(
   promptId: string,
   aiSide: Side,
 ): OpeningHandResyncResult {
-  if (staleDrawPromptIds.delete(promptId)) return { synced: 0, missing: 0 };
+  const cached = cachedMidDrawResults.get(promptId);
+  if (cached && !pendingDrawSwaps.has(promptId)) {
+    cachedMidDrawResults.delete(promptId);
+    return cached;
+  }
+  if (staleDrawPromptIds.delete(promptId)) {
+    syncAiHandSlots(state, aiSide, true);
+    return { synced: 0, missing: 0 };
+  }
   const pending = pendingDrawSwaps.get(promptId);
   const scanned = tabletopOverrideQueue.cardDraws.find((entry) => entry.promptId === promptId);
   if (!pending || !scanned || scanned.side !== pending.side || scanned.deck !== pending.deck
     || !cardMatches(scanned.cardId, pending.side, pending.deck)) {
+    syncAiHandSlots(state, aiSide);
     return { synced: 0, missing: 1 };
   }
 
@@ -420,46 +550,80 @@ export function applyPendingDrawSwap(
   if (placeholderIndex < 0
     || (hand.includes(scanned.cardId) && scanned.cardId !== pending.placeholderId)
     || (scanned.cardId !== pending.placeholderId && !drawPile.includes(scanned.cardId))) {
+    syncAiHandSlots(state, aiSide);
     return { synced: 0, missing: 1 };
   }
 
-  hand.splice(placeholderIndex, 1);
-  drawPile.unshift(pending.placeholderId);
-  const replacementIndex = drawPile.indexOf(scanned.cardId);
-  if (replacementIndex < 0) {
-    hand.push(pending.placeholderId);
-    drawPile.shift();
-    return { synced: 0, missing: 1 };
+  if (scanned.cardId !== pending.placeholderId) {
+    const replacementIndex = drawPile.indexOf(scanned.cardId);
+    if (replacementIndex < 0) {
+      syncAiHandSlots(state, aiSide);
+      return { synced: 0, missing: 1 };
+    }
+    const replacement = drawPile.splice(replacementIndex, 1)[0]!;
+    drawPile.unshift(pending.placeholderId);
+    hand[placeholderIndex] = replacement;
   }
-  hand.push(drawPile.splice(replacementIndex, 1)[0]!);
+
   tabletopOverrideQueue.cardDraws.splice(
     tabletopOverrideQueue.cardDraws.indexOf(scanned),
     1,
   );
   pendingDrawSwaps.delete(promptId);
-  if (pending.side === aiSide && !aiHandSlots.includes(scanned.cardId)) aiHandSlots.push(scanned.cardId);
+  syncAiHandSlots(state, aiSide, true);
   return { synced: 1, missing: 0 };
 }
 
 export function cancelPendingDrawSwaps(): void {
+  const hadPendingMidOrRecover = pendingDrawSwaps.size > 0 || recoverDrawsByTurn.size > 0;
+  const released: string[] = [];
+  for (const entry of tabletopOverrideQueue.cardDraws) {
+    if (scannedCardIds.delete(entry.cardId)) {
+      released.push(entry.cardId);
+    }
+  }
   tabletopOverrideQueue.cardDraws.splice(0, tabletopOverrideQueue.cardDraws.length);
   recoverDrawsByTurn.clear();
+  recoverExpectedCountByTurn.clear();
   pendingDrawSwaps.clear();
   staleDrawPromptIds.clear();
   staleRecoverDrawSlotsByTurn.clear();
+  cachedMidDrawResults.clear();
+  cachedRecoverResults.clear();
+  cachedOpeningResult = null;
+  if (hadPendingMidOrRecover) {
+    aiHandInitialized = true;
+    pendingDrawsCanceledHandler?.();
+  }
+  notifyReleasedCardIds(released);
 }
 
-export function rememberRecoverDraws(state: GameState, turn: number): void {
+export function rememberRecoverDraws(
+  state: GameState,
+  turn: number,
+  beforeState?: GameState,
+  preScannedIds?: ReadonlySet<string>,
+): Set<string> {
   const draws: RecoverDraws = {};
+  const drawnSlots = new Set<string>();
   for (const side of ['fp', 'shadow'] as Side[]) {
+    const previousHand = beforeState ? new Set(beforeState.cards[side].hand) : null;
     const sideDraws: Partial<Record<Deck, string>> = {};
     for (const cardId of state.cards[side].hand.slice(-2)) {
+      if (previousHand && previousHand.has(cardId)) continue;
+      if (preScannedIds && preScannedIds.has(cardId)) continue;
       const deck = deckForCard(cardId);
-      if (deck) sideDraws[deck] = cardId;
+      if (deck) {
+        sideDraws[deck] = cardId;
+        drawnSlots.add(`${side}:${deck}`);
+      }
     }
     draws[side] = sideDraws;
   }
+  cachedRecoverResults.delete(turn);
   recoverDrawsByTurn.set(turn, draws);
+  recoverExpectedCountByTurn.set(turn, drawnSlots.size);
+  return drawnSlots;
 }
 
 export function pruneStaleDrawSwaps(state: GameState, aiSide: Side | null): void {
@@ -473,7 +637,8 @@ export function pruneStaleDrawSwaps(state: GameState, aiSide: Side | null): void
     for (const side of ['fp', 'shadow'] as Side[]) {
       for (const deck of ['character', 'strategy'] as Deck[]) {
         const drawnId = draws[side]?.[deck];
-        if (drawnId && state.cards[side].hand.includes(drawnId)) continue;
+        if (!drawnId) continue;
+        if (state.cards[side].hand.includes(drawnId)) continue;
         const sideDraws = draws[side];
         if (sideDraws) delete sideDraws[deck];
         const key = `${side}:${deck}`;
@@ -501,20 +666,26 @@ export function pruneStaleDrawSwaps(state: GameState, aiSide: Side | null): void
     kept.push(entry);
   }
   tabletopOverrideQueue.cardDraws.splice(0, tabletopOverrideQueue.cardDraws.length, ...kept);
-  if (aiSide) {
-    const aiHand = new Set(state.cards[aiSide].hand);
-    const pendingAiCards = new Set(getPendingAiPlayedCardIds());
-    aiHandSlots.splice(0, aiHandSlots.length,
-      ...aiHandSlots.filter((cardId) => aiHand.has(cardId) || pendingAiCards.has(cardId)));
-  }
+  syncAiHandSlots(state, aiSide);
 }
 
 export function resyncRecoverDraws(state: GameState, aiSide: Side, turn: number): OpeningHandResyncResult {
+  const cached = cachedRecoverResults.get(turn);
+  if (cached && !recoverDrawsByTurn.has(turn)) {
+    cachedRecoverResults.delete(turn);
+    return cached;
+  }
   const draws = recoverDrawsByTurn.get(turn);
+  const expectedCount = recoverExpectedCountByTurn.get(turn) ?? 4;
   recoverDrawsByTurn.delete(turn);
+  recoverExpectedCountByTurn.delete(turn);
   const promptPrefix = `recover-draw-${turn}-`;
-  if (!tabletopOverrideQueue.enabled || !draws) return { synced: 0, missing: 4 };
+  if (!tabletopOverrideQueue.enabled || !draws) {
+    syncAiHandSlots(state, aiSide);
+    return { synced: 0, missing: expectedCount };
+  }
 
+  const humanSide = otherSide(aiSide);
   const completed = new Set<CardDrawOverride>();
   const staleSlots = staleRecoverDrawSlotsByTurn.get(turn) ?? new Set<string>();
   const scanned = tabletopOverrideQueue.cardDraws.filter((entry) => entry.promptId?.startsWith(promptPrefix));
@@ -523,7 +694,7 @@ export function resyncRecoverDraws(state: GameState, aiSide: Side, turn: number)
     if (staleSlots.has(`${side}:${deck}`)) {
       continue;
     }
-    const expectedSide: Side = entry.promptId?.includes('-ai-') ? aiSide : 'fp';
+    const expectedSide: Side = entry.promptId?.includes('-ai-') ? aiSide : humanSide;
     const drawnId = draws[side]?.[deck];
     if (side !== expectedSide || !drawnId || !cardMatches(cardId, side, deck)) continue;
 
@@ -533,15 +704,13 @@ export function resyncRecoverDraws(state: GameState, aiSide: Side, turn: number)
     if (drawnIndex < 0 || (hand.includes(cardId) && cardId !== drawnId)
       || (cardId !== drawnId && !drawPile.includes(cardId))) continue;
 
-    hand.splice(drawnIndex, 1);
-    drawPile.unshift(drawnId);
-    const replacementIndex = drawPile.indexOf(cardId);
-    if (replacementIndex < 0) {
-      hand.push(drawnId);
-      drawPile.shift();
-      continue;
+    if (cardId !== drawnId) {
+      const replacementIndex = drawPile.indexOf(cardId);
+      if (replacementIndex < 0) continue;
+      const replacement = drawPile.splice(replacementIndex, 1)[0]!;
+      drawPile.unshift(drawnId);
+      hand[drawnIndex] = replacement;
     }
-    hand.push(drawPile.splice(replacementIndex, 1)[0]!);
     completed.add(entry);
   }
 
@@ -555,9 +724,10 @@ export function resyncRecoverDraws(state: GameState, aiSide: Side, turn: number)
     if (promptId.startsWith(promptPrefix)) staleDrawPromptIds.delete(promptId);
   }
   staleRecoverDrawSlotsByTurn.delete(turn);
+  syncAiHandSlots(state, aiSide, true);
   return {
     synced: completed.size,
-    missing: Math.max(0, 4 - completed.size - staleSlots.size),
+    missing: Math.max(0, expectedCount - completed.size - staleSlots.size),
   };
 }
 
@@ -565,6 +735,11 @@ export function resyncOpeningHand(state: GameState, aiSide: Side): OpeningHandRe
   const slots = (['fp', 'shadow'] as Side[]).flatMap((side) =>
     (['character', 'strategy'] as Deck[]).map((deck) => ({ side, deck })));
   if (!tabletopOverrideQueue.enabled) return { synced: 0, missing: slots.length };
+  if (cachedOpeningResult && tabletopOverrideQueue.cardDraws.length === 0) {
+    const out = cachedOpeningResult;
+    cachedOpeningResult = null;
+    return out;
+  }
 
   const slotKey = (side: Side, deck: Deck): string => `${side}:${deck}`;
   const candidates = tabletopOverrideQueue.cardDraws.filter(({ side, deck, cardId }) =>
@@ -599,8 +774,46 @@ export function resyncOpeningHand(state: GameState, aiSide: Side): OpeningHandRe
     tabletopOverrideQueue.cardDraws.length,
     ...tabletopOverrideQueue.cardDraws.filter((entry) => !consumed.has(entry)),
   );
+  aiHandInitialized = true;
   aiHandSlots.splice(0, aiHandSlots.length, ...scannedAiCards);
+  syncAiHandSlots(state, aiSide, true);
   return { synced: consumed.size, missing: slots.filter(({ side, deck }) => !syncedSlots.has(slotKey(side, deck))).length };
+}
+
+export function flushCompletedDrawSwaps(state: GameState, aiSide: Side): boolean {
+  if (!tabletopOverrideQueue.enabled) return false;
+  let changed = false;
+
+  for (const promptId of [...pendingDrawSwaps.keys()]) {
+    if (hasQueuedPrompt((prompt) => prompt.id === promptId)) continue;
+    if (!tabletopOverrideQueue.cardDraws.some((entry) => entry.promptId === promptId)
+      && !staleDrawPromptIds.has(promptId)) {
+      continue;
+    }
+    const result = applyPendingDrawSwap(state, promptId, aiSide);
+    cachedMidDrawResults.set(promptId, result);
+    changed = true;
+  }
+
+  for (const turn of [...recoverDrawsByTurn.keys()]) {
+    const prefix = `recover-draw-${turn}-`;
+    if (hasQueuedPrompt((prompt) => prompt.id.startsWith(prefix))) continue;
+    const expected = recoverExpectedCountByTurn.get(turn) ?? 4;
+    const staleCount = staleRecoverDrawSlotsByTurn.get(turn)?.size ?? 0;
+    const hasScans = tabletopOverrideQueue.cardDraws.some((entry) => entry.promptId?.startsWith(prefix));
+    if (!hasScans && expected > staleCount) continue;
+    const result = resyncRecoverDraws(state, aiSide, turn);
+    cachedRecoverResults.set(turn, result);
+    changed = true;
+  }
+
+  if (!hasQueuedPrompt((prompt) => prompt.id.startsWith('opening-'))
+    && tabletopOverrideQueue.cardDraws.some((entry) => entry.promptId?.startsWith('opening-'))) {
+    cachedOpeningResult = resyncOpeningHand(state, aiSide);
+    changed = true;
+  }
+
+  return changed;
 }
 
 export function peekCardDraw(side: Side, deck: Deck): string | null {
@@ -614,6 +827,7 @@ export function takeCardDraw(side: Side, deck: Deck): string | null {
   const next = tabletopOverrideQueue.cardDraws[0];
   if (!next || next.side !== side || next.deck !== deck) return null;
   tabletopOverrideQueue.cardDraws.shift();
+  consumedPreQueuedCardIds.add(next.cardId);
   return next.cardId;
 }
 
@@ -642,26 +856,38 @@ function otherSide(side: Side): Side {
 export function ingestScannedEvents(events: readonly TabletopScanEvent[], aiSide: Side | null): ScanIngestResult {
   let accepted = 0;
   let warning: string | null = null;
+  const releasedCardIds: string[] = [];
+
+  const releaseIfUnused = (cardId: string): void => {
+    if (!scannedCardIds.has(cardId) && !releasedCardIds.includes(cardId)) {
+      releasedCardIds.push(cardId);
+    }
+  };
+
   for (const event of events) {
     if (event.engine_kind !== 'event') continue;
-    const prompt = getActivePrompt();
-    const isFixPrompt = prompt?.kind === 'scan_card' && Boolean(prompt.mismatch);
-
-    if (!isFixPrompt && scannedCardIds.has(event.engine_id)) {
-      warning = 'Duplicate card: already scanned in this game. Use "Wrong Card — Fix" or Reset Cam if fixing a misread.';
+    const cardSide = sideForCard(event.engine_id);
+    const cardDeck = deckForCard(event.engine_id);
+    if (!cardSide || !cardDeck) {
+      warning = 'Unrecognized Event card.';
+      releaseIfUnused(event.engine_id);
       continue;
     }
-    scannedCardIds.add(event.engine_id);
+
+    const prompt = getActivePrompt();
     if (prompt?.kind === 'scan_card') {
-      if (staleDrawPromptIds.has(prompt.id)) {
-        accepted++;
-        warning = null;
-        advancePrompt();
-        continue;
-      }
       if (prompt.mismatch) {
-        // Free up the wrongly assigned card ID so it can be scanned again later if needed
+        if (cardSide !== prompt.side) {
+          warning = 'Wrong card type for this step.';
+          releaseIfUnused(event.engine_id);
+          continue;
+        }
+        // Free up the wrongly assigned card ID and do not burn the physical card being shuffled back into its deck.
         scannedCardIds.delete(prompt.mismatch.playedId);
+        if (!releasedCardIds.includes(prompt.mismatch.playedId)) {
+          releasedCardIds.push(prompt.mismatch.playedId);
+        }
+        releaseIfUnused(event.engine_id);
         const actualPhysicalName = EVENT_BY_ID[event.engine_id]?.name ?? event.engine_id;
         warning = reconcileDeckMismatch(
           prompt.mismatch.playedId,
@@ -673,37 +899,61 @@ export function ingestScannedEvents(events: readonly TabletopScanEvent[], aiSide
         advancePrompt();
         continue;
       }
-      const cardSide = sideForCard(event.engine_id);
-      const cardDeck = deckForCard(event.engine_id);
+
       if (cardSide !== prompt.side || cardDeck !== prompt.deck) {
         warning = 'Wrong card type for this step.';
+        releaseIfUnused(event.engine_id);
+        continue;
+      }
+      if (scannedCardIds.has(event.engine_id)
+        || tabletopOverrideQueue.cardDraws.some((entry) => entry.cardId === event.engine_id)) {
+        warning = 'Duplicate card: already scanned in this game. Use "Wrong Card — Fix" or Reset Cam if fixing a misread.';
         continue;
       }
       if (aiHandSlots.includes(event.engine_id)) {
         warning = 'This card was already scanned for the AI hand.';
         continue;
       }
+      if (staleDrawPromptIds.has(prompt.id)) {
+        scannedCardIds.add(event.engine_id);
+        accepted++;
+        warning = null;
+        advancePrompt();
+        continue;
+      }
+      scannedCardIds.add(event.engine_id);
       queueCardDraw(prompt.side, prompt.deck, event.engine_id, prompt.id);
-      if (prompt.side === aiSide && !pendingDrawSwaps.has(prompt.id)) aiHandSlots.push(event.engine_id);
       accepted++;
       warning = null;
       advancePrompt();
       continue;
     }
 
-    if (!aiSide) continue;
+    if (prompt !== null || !aiSide) {
+      releaseIfUnused(event.engine_id);
+      continue;
+    }
     const side = event.mode === 'ai_draw' ? aiSide : otherSide(aiSide);
-    if (sideForCard(event.engine_id) !== side) continue;
-    const deck = deckForCard(event.engine_id);
-    if (!deck) continue;
+    if (cardSide !== side) {
+      warning = 'Wrong card type for this scan mode.';
+      releaseIfUnused(event.engine_id);
+      continue;
+    }
+    if (scannedCardIds.has(event.engine_id)
+      || tabletopOverrideQueue.cardDraws.some((entry) => entry.cardId === event.engine_id)) {
+      warning = 'Duplicate card: already scanned in this game. Use "Wrong Card — Fix" or Reset Cam if fixing a misread.';
+      continue;
+    }
     if (event.mode === 'ai_draw' && aiHandSlots.includes(event.engine_id)) {
       warning = 'This card was already scanned for the AI hand.';
       continue;
     }
-    queueCardDraw(side, deck, event.engine_id);
-    if (event.mode === 'ai_draw') aiHandSlots.push(event.engine_id);
+    scannedCardIds.add(event.engine_id);
+    queueCardDraw(side, cardDeck, event.engine_id);
     accepted++;
     warning = null;
   }
-  return { accepted, warning };
+
+  notifyReleasedCardIds(releasedCardIds);
+  return { accepted, warning, releasedCardIds };
 }

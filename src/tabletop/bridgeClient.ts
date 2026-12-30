@@ -1,6 +1,7 @@
 import {
   aiHandSlots,
   ingestScannedEvents,
+  setReleasedCardIdsHandler,
   setTabletopOverridesEnabled,
   tabletopOverrideQueue,
   type TabletopScanEvent,
@@ -39,6 +40,7 @@ let syncedPromptRevision = -1;
 let syncingPrompt = false;
 let scanWarning: string | null = null;
 let gameId: string | null = null;
+const pendingReleaseCardIds = new Set<string>();
 
 function createSnapshot(): TabletopBridgeSnapshot {
   return {
@@ -81,6 +83,7 @@ export async function resetTabletopScanner(): Promise<void> {
   try {
     const response = await fetch(RESET_URL, { method: 'POST' });
     if (!response.ok) throw new Error('Bridge reset failed');
+    pendingReleaseCardIds.clear();
     setScanWarning(null);
     connected = true;
   } catch {
@@ -91,17 +94,19 @@ export async function resetTabletopScanner(): Promise<void> {
 }
 
 async function pushActivePrompt(): Promise<void> {
-  if (syncingPrompt) return;
+  if (!tabletopOverrideQueue.enabled || syncingPrompt) return;
   syncingPrompt = true;
   try {
-    while (syncedPromptRevision !== promptRevision) {
+    while (syncedPromptRevision !== promptRevision || pendingReleaseCardIds.size > 0) {
       const revision = promptRevision;
+      const releaseCardIds = [...pendingReleaseCardIds];
       const response = await fetch(PROMPT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: getActivePrompt(), gameId }),
+        body: JSON.stringify({ prompt: getActivePrompt(), gameId, aiSide, releaseCardIds }),
       });
       if (!response.ok) throw new Error('Bridge prompt sync failed');
+      for (const id of releaseCardIds) pendingReleaseCardIds.delete(id);
       syncedPromptRevision = revision;
     }
   } catch {
@@ -111,6 +116,13 @@ async function pushActivePrompt(): Promise<void> {
     publish();
   }
 }
+
+setReleasedCardIdsHandler((cardIds) => {
+  if (cardIds.length === 0) return;
+  for (const id of cardIds) pendingReleaseCardIds.add(id);
+  promptRevision++;
+  if (tabletopOverrideQueue.enabled) void pushActivePrompt();
+});
 
 subscribePrompts(() => {
   promptRevision++;
@@ -164,12 +176,16 @@ export function refreshTabletopBridgeSnapshot(): void {
 }
 
 export function setTabletopBridgeAiSide(side: Side | null): void {
+  if (aiSide === side) return;
   aiSide = side;
+  promptRevision++;
+  if (tabletopOverrideQueue.enabled) void pushActivePrompt();
 }
 
 export function setTabletopBridgeGameId(id: string): void {
   if (gameId === id) return;
   gameId = id;
+  pendingReleaseCardIds.clear();
   generation++;
   promptRevision++;
   if (tabletopOverrideQueue.enabled) void pushActivePrompt();
