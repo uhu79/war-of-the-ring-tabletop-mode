@@ -174,8 +174,7 @@ function rollHits(state: GameState, ownRegion: RegionId, enemyRegion: RegionId, 
   // roll bonus never rescues a 1.
   const onesBackfire = !!enemyMods.enemyOnesBackfire;
   let backfire = 0;
-  const override = takeCombatRoll(side, count);
-  let hits = withRng(state, (rng) => {
+  let hits = withRng(state, 'combatRoll', (rng) => {
     let h = 0, failed = 0;
     for (let i = 0; i < count; i++) {
       const d = override?.dice[i] ?? rng.rollDie(6); roll?.dice.push(d);
@@ -1197,7 +1196,7 @@ function resolvePreCombat(state: GameState, pc: PendingCombat, aMods: CombatMods
       const dice = ef.mods.preCombatAttackDice;
       // Logged in the same shape as Sudden Strike / Charge (player report 2t4s0c6p4q2f3f2q).
       const faces: number[] = [];
-      const hits = withRng(state, (rng) => { let h = 0; for (let i = 0; i < dice; i++) { const d = rng.rollDie(6); faces.push(d); if (d >= 4) h++; } return h; });
+      const hits = withRng(state, 'combatCardDice', (rng) => { let h = 0; for (let i = 0; i < dice; i++) { const d = rng.rollDie(6); faces.push(d); if (d >= 4) h++; } return h; });
       log(state, null, 'combat', `${preCardTitle(ef.side)}: [${faces.join(' ')}] on 4+ → ${hits} hit${hits === 1 ? '' : 's'}`, { side: ef.side, dice: faces });
       noteCardRoll(pc, ef.side, 'before', faces, 4, hits);
       if (hits > 0 && askCasualties(foe, foeSide, hits)) return true;
@@ -1228,7 +1227,7 @@ function resolvePreCombat(state: GameState, pc: PendingCombat, aMods: CombatMods
       if (dice <= 0) continue;
       const target = ef.side === pc.attacker && (pc.siege || (pc.fortified && pc.round === 0)) ? 6 : 5;
       const faces: number[] = [];
-      const hits = withRng(state, (rng) => { let h = 0; for (let i = 0; i < dice; i++) { const d = rng.rollDie(6); faces.push(d); if (d >= target) h++; } return h; });
+      const hits = withRng(state, 'combatCardDice', (rng) => { let h = 0; for (let i = 0; i < dice; i++) { const d = rng.rollDie(6); faces.push(d); if (d >= target) h++; } return h; });
       log(state, null, 'combat', `${preCardTitle(ef.side)}: [${faces.join(' ')}] on ${target}+ → ${hits} hit${hits === 1 ? '' : 's'}`, { side: ef.side, dice: faces });
       noteCardRoll(pc, ef.side, 'before', faces, target, hits);
       if (hits > 0 && askCasualties(foe, foeSide, hits)) return true;
@@ -2092,7 +2091,7 @@ export function combatStep(state: GameState): void {
           pc.onslaughtAttack = undefined;
           const dice: number[] = [];
           let oHits = 0;
-          withRng(state, (rng) => { for (let i = 0; i < paid; i++) { const r = rng.rollDie(6); dice.push(r); if (r >= 4) oHits++; } });
+          withRng(state, 'combatCardDice', (rng) => { for (let i = 0; i < paid; i++) { const r = rng.rollDie(6); dice.push(r); if (r >= 4) oHits++; } });
           const enemy = other(oSide);
           const target = oSide === pc.attacker ? defForce(state, pc) : atkForce(state, pc);
           log(state, null, 'combat', `Onslaught counter-attack: [${dice.join(' ')}] on 4+ → ${oHits} hit${oHits === 1 ? '' : 's'}`);
@@ -2156,7 +2155,7 @@ export function combatStep(state: GameState): void {
             // Strike, which roll at the normal odds (player report pdr0p7utegolu4dw).
             const target = 5;
             const faces: number[] = [];
-            const hits = withRng(state, (rng) => { let h = 0; for (let i = 0; i < dice; i++) { const d = rng.rollDie(6); faces.push(d); if (d >= target) h++; } return h; });
+            const hits = withRng(state, 'combatCardDice', (rng) => { let h = 0; for (let i = 0; i < dice; i++) { const d = rng.rollDie(6); faces.push(d); if (d >= target) h++; } return h; });
             log(state, null, 'combat', `${side === 'fp' ? 'Free Peoples' : 'Shadow'} additional attack (after casualties): [${faces.join(' ')}] on ${target}+ → ${hits} hit${hits === 1 ? '' : 's'}`);
             noteCardRoll(pc, side, 'after', faces, target, hits);
             if (hits > 0) {

@@ -32,5 +32,5 @@ export function rollPool(state: GameState, side: Side, count: number): DieFace[]
   const override = takeActionRoll(side, count);
   if (override) return override;
   const faces = side === 'fp' ? FP_DIE_FACES : SHADOW_DIE_FACES;
-  return withRng(state, (rng) => Array.from({ length: count }, () => rng.pick(faces)));
+  return withRng(state, 'actionDice', (rng) => Array.from({ length: count }, () => rng.pick(faces)));
 }
