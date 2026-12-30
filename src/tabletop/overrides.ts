@@ -20,14 +20,16 @@ const rngPickQueue: string[] = [];
 let capturingRngRequests = false;
 let capturedRngRequests: PendingRngRequest[] = [];
 
-export function queueRngDice(dice: readonly number[]): void {
+export function queueRngDice(dice: readonly number[], promptId?: string): void {
   if (!isD6(dice)) throw new Error('Dice must be values from 1 to 6.');
   rngDiceQueue.push(...dice);
+  if (promptId) physicalCombatRollQueuedHandler?.(promptId);
 }
 
-export function queueRngPick(value: string): void {
+export function queueRngPick(value: string, promptId?: string): void {
   if (!value) throw new Error('Pick value cannot be empty.');
   rngPickQueue.push(value);
+  if (promptId) physicalCombatRollQueuedHandler?.(promptId);
 }
 
 export function beginRngCapture(): void {

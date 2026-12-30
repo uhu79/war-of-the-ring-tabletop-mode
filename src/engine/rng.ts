@@ -41,9 +41,10 @@ export function setRngInterceptor(interceptor: RngInterceptor | null): void {
   rngInterceptor = interceptor;
 }
 
-export function withRng<T>(state: GameState, _event: RandomEvent, body: (rng: Rng) => T): T {
-  const rng = Rng.fromState(state.rngState);
+export function withRng<T>(state: GameState, event: RandomEvent, body: (rng: Rng) => T): T {
+  const baseRng = Rng.fromState(state.rngState);
+  const rng = rngInterceptor ? rngInterceptor(event, baseRng) : baseRng;
   const result = body(rng);
-  state.rngState = rng.serialize();
+  state.rngState = baseRng.serialize();
   return result;
 }

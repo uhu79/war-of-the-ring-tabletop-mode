@@ -1668,7 +1668,7 @@ export function TabletopKioskOverlay({
                     if (dice.length !== activePrompt.count) {
                       throw new Error(`Enter exactly ${activePrompt.count} die results.`);
                     }
-                    queueRngDice(dice);
+                    queueRngDice(dice, activePrompt.id);
                     advancePrompt();
                   });
                 }}
@@ -1684,7 +1684,7 @@ export function TabletopKioskOverlay({
                     if (dice.length !== activePrompt.count) {
                       throw new Error(`Enter exactly ${activePrompt.count} die results.`);
                     }
-                    queueRngDice(dice);
+                    queueRngDice(dice, activePrompt.id);
                     advancePrompt();
                   })}
                   style={primaryButtonStyle}
@@ -1713,7 +1713,7 @@ export function TabletopKioskOverlay({
                       key={option}
                       type="button"
                       onClick={() => queue(() => {
-                        queueRngPick(option);
+                        queueRngPick(option, activePrompt.id);
                         advancePrompt();
                       })}
                       style={{ ...primaryButtonStyle, padding: '10px 14px', fontSize: 14 }}
