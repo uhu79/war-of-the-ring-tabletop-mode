@@ -177,7 +177,7 @@ function rollHits(state: GameState, ownRegion: RegionId, enemyRegion: RegionId, 
   let hits = withRng(state, 'combatRoll', (rng) => {
     let h = 0, failed = 0;
     for (let i = 0; i < count; i++) {
-      const d = override?.dice[i] ?? rng.rollDie(6); roll?.dice.push(d);
+      const d = rng.rollDie(6); roll?.dice.push(d);
       if (d === 6 || (d !== 1 && d >= target)) h++;
       else if (d === 1 && onesBackfire) backfire++; // a miss that cannot be re-rolled
       else failed++;
@@ -194,7 +194,7 @@ function rollHits(state: GameState, ownRegion: RegionId, enemyRegion: RegionId, 
     h += early; failed -= early;
     const rerollDice = allowReroll ? Math.min(lead, failed) : 0;
     let rh = 0;
-    for (let i = 0; i < rerollDice; i++) { const d = override?.rerolls[i] ?? rng.rollDie(6); roll?.rerolls.push(d); if (d === 6 || (d !== 1 && d >= rerollTarget)) { h++; rh++; failed--; } }
+    for (let i = 0; i < rerollDice; i++) { const d = rng.rollDie(6); roll?.rerolls.push(d); if (d === 6 || (d !== 1 && d >= rerollTarget)) { h++; rh++; failed--; } }
     if (roll) roll.rerollHits = rh;
     return h;
   });

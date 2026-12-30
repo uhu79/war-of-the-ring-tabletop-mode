@@ -564,8 +564,8 @@ function huntRoll(state: GameState, level: number, bonus: number, rerolls: numbe
     const faces: number[] = [], rfaces: number[] = [];
     let hits = 0;
     const failedIdx: number[] = [];
-    for (let i = 0; i < level; i++) { const d = override?.dice[i] ?? rng.rollDie(6); faces.push(d); if (d !== 1 && d + bonus >= 6) hits++; else failedIdx.push(i); }
-    for (let i = 0; i < Math.min(rerolls, failedIdx.length); i++) { const d = override?.rerollDice[i] ?? rng.rollDie(6); rfaces.push(d); if (d !== 1 && d + bonus >= 6) hits++; }
+    for (let i = 0; i < level; i++) { const d = rng.rollDie(6); faces.push(d); if (d !== 1 && d + bonus >= 6) hits++; else failedIdx.push(i); }
+    for (let i = 0; i < Math.min(rerolls, failedIdx.length); i++) { const d = rng.rollDie(6); rfaces.push(d); if (d !== 1 && d + bonus >= 6) hits++; }
     return { successes: hits, dice: faces, rerollDice: rfaces };
   });
   state.hunt.lastRoll = { level, bonus, dice, rerolls: rerollDice, successes, mordor: false };
