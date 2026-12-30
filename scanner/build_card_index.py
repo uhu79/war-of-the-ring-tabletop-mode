@@ -3,12 +3,28 @@ import pickle
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 CARDS_PATH = ROOT / "assets" / "event-cards.json"
 CROPS_PATH = ROOT / "tmp_cards" / "event"
 OUT_PATH = Path(__file__).resolve().parent / "data" / "orb_index.pkl"
 MAX_FEATURES = 1200
+
+# Focus ORB on the unique title bar + artwork area, ignoring boilerplate rules text and outer borders.
+ROI_TOP_FRAC = 0.04     # Trim top outer border
+ROI_BOTTOM_FRAC = 0.56  # Keep title + artwork, drop bottom event/combat text box
+ROI_SIDE_FRAC = 0.06    # Trim left/right shared borders
+
+
+def build_roi_mask(height: int, width: int) -> np.ndarray:
+    mask = np.zeros((height, width), dtype=np.uint8)
+    y0 = int(height * ROI_TOP_FRAC)
+    y1 = int(height * ROI_BOTTOM_FRAC)
+    x0 = int(width * ROI_SIDE_FRAC)
+    x1 = int(width * (1.0 - ROI_SIDE_FRAC))
+    mask[y0:y1, x0:x1] = 255
+    return mask
 
 
 def main():
@@ -34,8 +50,10 @@ def main():
         if w > 500:
             scale = 500.0 / w
             img = cv2.resize(img, (500, int(h * scale)), interpolation=cv2.INTER_AREA)
+            h, w = img.shape
 
-        kp, des = orb.detectAndCompute(img, None)
+        mask = build_roi_mask(h, w)
+        kp, des = orb.detectAndCompute(img, mask)
         if des is None or len(des) == 0:
             print(f"NO FEATURES: {c['name']} ({path})")
             continue

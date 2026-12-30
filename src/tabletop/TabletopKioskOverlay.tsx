@@ -53,6 +53,7 @@ import {
 import {
   advancePrompt,
   buildOpeningHandPrompts,
+  buildHumanCardFixPrompt,
   clearPrompts,
   enqueuePrompt,
   getActivePrompt,
@@ -2973,18 +2974,38 @@ function ModeBOverlay({
                   {playEventActs.map((action) => {
                     const opts = dieOptions(action, view, me);
                     const displayDie = activeDie ?? trivialDie(opts, action.kind) ?? (opts.length === 1 ? opts[0] : null);
-                    const title = EVENT_BY_ID[action.cardId]?.name ?? cardName(action.cardId);
+                    const cardMeta = EVENT_BY_ID[action.cardId];
+                    const title = cardMeta?.name ?? cardName(action.cardId);
+                    const deck: Deck = cardMeta?.deck === 'Character' ? 'character' : 'strategy';
                     return (
-                      <button
-                        key={action.cardId}
-                        type="button"
-                        disabled={busy}
-                        onClick={() => onSubmit(action)}
-                        style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 7 }}
-                      >
-                        {displayDie && <DieTag face={displayDie} />}
-                        <span>{title}</span>
-                      </button>
+                      <div key={action.cardId} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onSubmit(action)}
+                          style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', gap: 7 }}
+                        >
+                          {displayDie && <DieTag face={displayDie} />}
+                          <span>{title}</span>
+                        </button>
+                        <button
+                          type="button"
+                          title={`Wrong card detected? Fix "${title}"`}
+                          onClick={() => {
+                            enqueuePrompt(buildHumanCardFixPrompt(me, action.cardId, title, deck));
+                          }}
+                          style={{
+                            ...buttonStyle,
+                            padding: '7px 7px',
+                            fontSize: 11,
+                            color: '#ffd1c8',
+                            background: '#4a231c',
+                            borderColor: '#a84d40',
+                          }}
+                        >
+                          Fix
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

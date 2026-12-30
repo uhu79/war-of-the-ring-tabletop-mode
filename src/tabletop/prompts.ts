@@ -158,6 +158,28 @@ export function buildMidTurnDrawPrompt(side: Side, deck: Deck, id: string, blind
   };
 }
 
+export function buildHumanCardFixPrompt(
+  side: Side,
+  cardId: string,
+  cardName: string,
+  deck: Deck,
+): ScanCardPrompt {
+  const sideLabel = side === 'fp' ? 'FP' : 'Shadow';
+  return {
+    id: `${side}-fix-${Date.now()}-${cardId}`,
+    kind: 'scan_card',
+    side,
+    deck,
+    blind: false,
+    label: `Fix ${sideLabel} Card — Scan the actual physical card you hold instead of "${cardName}"`,
+    mismatch: {
+      playedId: cardId,
+      playedName: cardName,
+      deck,
+    },
+  };
+}
+
 export function buildAiPlayedSlotPrompt(
   side: Side,
   slotIndex: number,

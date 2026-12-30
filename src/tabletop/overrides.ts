@@ -543,12 +543,14 @@ export function ingestScannedEvents(events: readonly TabletopScanEvent[], aiSide
   let warning: string | null = null;
   for (const event of events) {
     if (event.engine_kind !== 'event') continue;
-    if (scannedCardIds.has(event.engine_id)) {
-      warning = 'duplicate_card';
+    const prompt = getActivePrompt();
+    const isFixPrompt = prompt?.kind === 'scan_card' && Boolean(prompt.mismatch);
+
+    if (!isFixPrompt && scannedCardIds.has(event.engine_id)) {
+      warning = 'Duplicate card: already scanned in this game. Use "Wrong Card — Fix" or Reset Cam if fixing a misread.';
       continue;
     }
     scannedCardIds.add(event.engine_id);
-    const prompt = getActivePrompt();
     if (prompt?.kind === 'scan_card') {
       if (staleDrawPromptIds.has(prompt.id)) {
         accepted++;
@@ -557,6 +559,8 @@ export function ingestScannedEvents(events: readonly TabletopScanEvent[], aiSide
         continue;
       }
       if (prompt.mismatch) {
+        // Free up the wrongly assigned card ID so it can be scanned again later if needed
+        scannedCardIds.delete(prompt.mismatch.playedId);
         const actualPhysicalName = EVENT_BY_ID[event.engine_id]?.name ?? event.engine_id;
         warning = reconcileDeckMismatch(
           prompt.mismatch.playedId,

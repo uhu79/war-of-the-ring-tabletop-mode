@@ -133,17 +133,18 @@ def append_event(event):
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def emit_scan(mode, best_entry, score, ai_draw_count, used_card_ids):
+def emit_scan(mode, best_entry, score, ai_draw_count, used_card_ids, allow_duplicate=False):
     scanner_id = best_entry["id"]
     engine_id = best_entry["id"]
     engine_kind = best_entry.get("kind", "event")
     capture_freq, capture_duration = (880, 200) if mode == MODE_AI_DRAW else (1000, 200)
     capture_beep = play_ping(capture_freq, capture_duration)
 
-    if scanner_id in used_card_ids:
-        print("Scan rejected: this card was already used.")
+    if not allow_duplicate and scanner_id in used_card_ids:
+        msg = f"Duplicate: {best_entry['name']} already scanned" if mode != MODE_AI_DRAW else "Duplicate: card already scanned"
+        print(f"Scan rejected: {msg}")
         play_error_ping(capture_beep)
-        return ai_draw_count
+        return ai_draw_count, msg
 
     event = {
         "mode": mode,
@@ -156,21 +157,21 @@ def emit_scan(mode, best_entry, score, ai_draw_count, used_card_ids):
 
     ok, error = post_json(ENGINE_API, event)
     if not ok:
-        print("Scan rejected by bridge." if mode == MODE_AI_DRAW else f"Scan rejected by bridge: {error}")
+        msg = "Rejected by bridge" if mode == MODE_AI_DRAW else f"Rejected: {error}"
+        print(msg)
         play_error_ping(capture_beep)
-        return ai_draw_count
+        return ai_draw_count, msg
 
     append_event(event)
     used_card_ids.add(scanner_id)
 
     if mode == MODE_AI_DRAW:
         ai_draw_count += 1
-        # Blind log: never print card name or IDs in ai_draw mode
         print(f"[AI DRAW] Recorded draw #{ai_draw_count} ({engine_kind})")
     else:
         print(f"[PUBLIC PLAY] #{scanner_id} {best_entry['name']} -> {engine_id} (inliers: {score})")
 
-    return ai_draw_count
+    return ai_draw_count, None
 
 
 def create_stream_handler(frame_state, frame_condition, stop_event):
@@ -291,6 +292,8 @@ def main():
     last_pushed_id = None
     last_prompt_id = None
     last_reset_seq = None
+    last_error_text = ""
+    last_error_until = 0.0
 
     shared_state = {"prompt": None, "reset_seq": None}
     state_lock = threading.Lock()
@@ -346,11 +349,13 @@ def main():
                     print(f"Bridge reset (seq {reset_seq}): cleared previously used card IDs.")
 
             prompt_text = ""
+            is_mismatch_fix = False
             if isinstance(prompt, dict) and prompt.get("kind") == "scan_card":
                 pid = prompt.get("id")
                 step = prompt.get("step", "")
                 label = prompt.get("label", "")
                 prompt_text = f"{step} {label}".strip()
+                is_mismatch_fix = bool(prompt.get("mismatch"))
                 target_mode = MODE_AI_DRAW if prompt.get("blind") else MODE_PUBLIC_PLAY
                 if pid != last_prompt_id:
                     last_prompt_id = pid
@@ -406,13 +411,19 @@ def main():
                 if streak_count >= LOCK_FRAMES:
                     locked = True
                     if best_card["id"] != last_pushed_id:
-                        ai_draw_count = emit_scan(
+                        ai_draw_count, scan_err = emit_scan(
                             mode,
                             best_card,
                             best_inliers,
                             ai_draw_count,
                             used_card_ids,
+                            allow_duplicate=is_mismatch_fix,
                         )
+                        if scan_err:
+                            last_error_text = scan_err
+                            last_error_until = time.monotonic() + 5.0
+                        else:
+                            last_error_text = ""
                         last_pushed_id = best_card["id"]
             else:
                 streak_id = None
@@ -451,6 +462,8 @@ def main():
             if prompt_text:
                 cv2.putText(display, f"PROMPT: {prompt_text}", (14, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (80, 220, 255), 2, cv2.LINE_AA)
                 y_offset += 30
+            if last_error_text and time.monotonic() < last_error_until:
+                cv2.putText(display, f"ERROR: {last_error_text}", (14, y_offset + 64), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (60, 60, 255), 2, cv2.LINE_AA)
             cv2.putText(display, header, (14, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(display, status, (14, y_offset + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
 
