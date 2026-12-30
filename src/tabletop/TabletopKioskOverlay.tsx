@@ -55,6 +55,7 @@ import {
 import {
   advancePrompt,
   buildOpeningHandPrompts,
+  buildRecoverDrawPrompts,
   buildHumanCardFixPrompt,
   clearPrompts,
   enqueuePrompt,
@@ -331,6 +332,9 @@ export function TabletopKioskOverlay({
   const [openingHandSynced, setOpeningHandSynced] = useState(false);
   const [showOpeningIntro, setShowOpeningIntro] = useState(false);
   const [openingIntroDismissed, setOpeningIntroDismissed] = useState(false);
+  const [showRoundIntro, setShowRoundIntro] = useState(false);
+  const [roundIntroTurn, setRoundIntroTurn] = useState<number | null>(null);
+  const [roundIntroDismissedTurn, setRoundIntroDismissedTurn] = useState<number | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState('');
   const [snapshotRefreshToken, setSnapshotRefreshToken] = useState(0);
@@ -638,9 +642,30 @@ export function TabletopKioskOverlay({
     ? /^recover-draw-(\d+)-/.exec(activePrompt.id)
     : null;
   const activeRecoverTurn = recoverTurnMatch ? Number(recoverTurnMatch[1]) : null;
+  const isPendingRoundIntro = Boolean(
+    snapshot.enabled &&
+    view?.turn &&
+    view.turn > 1 &&
+    activeRecoverTurn === view.turn &&
+    roundIntroDismissedTurn !== view.turn
+  );
   const activeMidDrawPromptId = activePrompt?.kind === 'scan_card' && activePrompt.id.startsWith('mid-turn-draw-')
     ? activePrompt.id
     : null;
+
+  const handleStartRoundDraws = useCallback(() => {
+    const targetTurn = roundIntroTurn ?? (activeRecoverTurn !== null ? activeRecoverTurn : (view?.turn ?? null));
+    setShowRoundIntro(false);
+    if (targetTurn !== null) {
+      setRoundIntroDismissedTurn(targetTurn);
+    }
+    if (getActivePrompt() === null && aiSide && targetTurn) {
+      setOpeningStatus('');
+      clearPrompts();
+      setPromptQueue(buildRecoverDrawPrompts(aiSide, targetTurn));
+      setWizardRunning(true);
+    }
+  }, [roundIntroTurn, activeRecoverTurn, view?.turn, aiSide]);
 
   // Drop stale die selection if no longer in pool
   const activeDie = selectedDie && view && (view.dice[me] ?? []).includes(selectedDie) ? selectedDie : null;
@@ -708,6 +733,38 @@ export function TabletopKioskOverlay({
 
   const voice = useTabletopVoice(isVoiceActive, (transcript) => {
     setLastHeard(transcript);
+
+    if (showRoundIntro || isPendingRoundIntro) {
+      const targetTurn = roundIntroTurn ?? (activeRecoverTurn !== null ? activeRecoverTurn : (view?.turn ?? null));
+      const roundCommands: { candidate: VoiceCommandCandidate; run: () => void }[] = [
+        {
+          candidate: { id: 'round-start', phrases: ['ok', 'continue', 'start', 'begin', 'start round draws'] },
+          run: () => {
+            handleStartRoundDraws();
+          },
+        },
+        {
+          candidate: { id: 'round-cancel', phrases: ['cancel'] },
+          run: () => {
+            setShowRoundIntro(false);
+            if (targetTurn !== null) {
+              setRoundIntroDismissedTurn(targetTurn);
+            }
+            clearPrompts();
+            cancelPendingDrawSwaps();
+            setWizardRunning(false);
+            setRecoverWizardTurn(null);
+            setMidDrawPrompt(null);
+            setOpeningStatus(`Round ${targetTurn ?? ''} draw scan canceled`);
+          },
+        },
+      ];
+      const matched = matchVoiceCommand(transcript, roundCommands.map((c) => c.candidate));
+      if (matched) {
+        roundCommands.find((c) => c.candidate.id === matched)?.run();
+      }
+      return;
+    }
 
     if (activePrompt) {
       if (activePrompt.kind === 'roll_action_dice') {
@@ -1035,6 +1092,14 @@ export function TabletopKioskOverlay({
     setShowOpeningIntro(true);
   }, [snapshot.enabled, aiSide, onResyncOpeningHand, openingHandSynced, wizardRunning, activePrompt, view?.turn, openingIntroDismissed, showOpeningIntro]);
 
+  useEffect(() => {
+    if (!snapshot.enabled || !view?.turn || view.turn <= 1) return;
+    if (activeRecoverTurn !== view.turn) return;
+    if (roundIntroDismissedTurn === view.turn || showRoundIntro) return;
+    setShowRoundIntro(true);
+    setRoundIntroTurn(view.turn);
+  }, [snapshot.enabled, view?.turn, activeRecoverTurn, roundIntroDismissedTurn, showRoundIntro]);
+
   // Reset Mode B transient states when turn/phase/choice changes
   const prevStateSig = useRef<string>('');
   const pendingKind = view?.pendingChoice?.kind ?? '';
@@ -1248,6 +1313,109 @@ export function TabletopKioskOverlay({
               style={primaryButtonStyle}
             >
               Start
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Next Round Intro Confirmation
+  if (showRoundIntro || isPendingRoundIntro) {
+    const displayRoundTurn = roundIntroTurn ?? (activeRecoverTurn !== null ? activeRecoverTurn : (view?.turn ?? 2));
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Tabletop Truth Gate"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 150,
+          background: '#0d0a07',
+          color: '#f0e9d8',
+          fontFamily: 'system-ui',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 20,
+          overflowY: 'auto',
+        }}
+      >
+        <div style={{
+          position: 'fixed',
+          top: 12,
+          right: 16,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          fontSize: 12,
+          color: '#cbbf9a',
+        }}>
+          {lastHeard && (
+            <span style={{ fontSize: 11, color: '#cbbf9a', opacity: 0.85, maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`Heard: ${lastHeard}`}>
+              "{lastHeard}"
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setVoiceEnabled((v) => !v)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11 }}
+          >
+            {voiceEnabled ? '🎤 Voice On' : '🔇 Voice Off'}
+          </button>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: bridgeDot }} />
+            Bridge {snapshot.connected ? 'connected' : 'disconnected'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setTabletopModeEnabled(false, aiSide)}
+            style={{ ...buttonStyle, padding: '4px 9px', fontSize: 11, opacity: 0.8 }}
+          >
+            Exit Tabletop
+          </button>
+        </div>
+
+        <div style={{
+          width: '100%',
+          maxWidth: 540,
+          background: '#1c1710',
+          border: '2px solid #90753c',
+          borderRadius: 14,
+          padding: 22,
+          boxShadow: '0 16px 48px #000c',
+        }}>
+          <div style={{ fontSize: 18, fontWeight: 700, color: '#ffe4a8', marginBottom: 10 }}>
+            Round {displayRoundTurn}
+          </div>
+          <div style={{ fontSize: 14, color: '#cbbf9a', marginBottom: 16, lineHeight: 1.4 }}>
+            Ready to draw and scan Event cards for Round {displayRoundTurn}.
+          </div>
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              onClick={() => {
+                setShowRoundIntro(false);
+                setRoundIntroDismissedTurn(displayRoundTurn);
+                clearPrompts();
+                cancelPendingDrawSwaps();
+                setWizardRunning(false);
+                setRecoverWizardTurn(null);
+                setMidDrawPrompt(null);
+                setOpeningStatus(`Round ${displayRoundTurn} draw scan canceled`);
+              }}
+              style={buttonStyle}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleStartRoundDraws}
+              style={primaryButtonStyle}
+            >
+              Start Round Draws
             </button>
           </div>
         </div>
@@ -1470,9 +1638,8 @@ export function TabletopKioskOverlay({
                         setShowOpeningIntro(true);
                         setOpeningIntroDismissed(false);
                       } else if (isRecoverDraw) {
-                        setOpeningStatus(`Returned from Turn ${activeRecoverTurn ?? view?.turn ?? ''} draw scan`);
-                        // Once Item 5's new-round announcement prompt is wired in,
-                        // replace this with setShowRoundIntro(true) so it goes straight back there.
+                        setShowRoundIntro(true);
+                        setRoundIntroTurn(activeRecoverTurn ?? view?.turn ?? null);
                       } else {
                         setOpeningStatus('Returned from draw scan');
                       }
