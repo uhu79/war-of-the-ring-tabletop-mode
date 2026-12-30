@@ -20,7 +20,10 @@ import { EVENT_BY_ID } from '../engine/data';
 import { setTabletopBridgeGameId } from '../tabletop/bridgeClient';
 import {
   applyPendingDrawSwap,
+  beginRngCapture,
+  endRngCapture,
   enqueueAiPlayedSlot,
+  installTabletopRngInterceptor,
   setPhysicalActionRollApplier,
   setPhysicalCombatRollQueuedHandler,
   getPhysicalDiceConfig,
@@ -36,9 +39,11 @@ import {
 } from '../tabletop/overrides';
 import {
   buildMidTurnDrawPrompt,
+  buildPickRandomPrompt,
   buildRecoverDrawPrompts,
   buildRollActionDicePrompt,
   buildRollCombatDicePrompt,
+  buildRollGenericDicePrompt,
   clearPrompts,
   enqueuePrompt,
   getActivePrompt,

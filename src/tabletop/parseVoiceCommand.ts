@@ -4,19 +4,114 @@ export interface VoiceCommandCandidate {
 }
 
 const STT_ALIASES: Record<string, string> = {
+  // Action dice faces
   master: 'muster',
   mustard: 'muster',
+  mister: 'muster',
+  musters: 'muster',
+  characters: 'character',
+  char: 'character',
+  armies: 'army',
+  events: 'event',
+  well: 'will',
+  wheel: 'will',
+  i: 'eye',
+  aye: 'eye',
+  hybrid: 'armymuster',
+
+  // Nations
   rowan: 'rohan',
+  roan: 'rohan',
   condor: 'gondor',
+  gander: 'gondor',
+  gonor: 'gondor',
   dwarf: 'dwarves',
   dwarfs: 'dwarves',
+  wharf: 'dwarves',
   elf: 'elves',
+  elvs: 'elves',
+  elvish: 'elves',
+  isenguard: 'isengard',
+  isengart: 'isengard',
+  eisengard: 'isengard',
+  saurons: 'sauron',
+  sauran: 'sauron',
+  soron: 'sauron',
+  southrons: 'southrons',
+  easterlings: 'easterlings',
+  easterling: 'easterlings',
+  harad: 'southrons',
+  norf: 'north',
+  norse: 'north',
+
+  // Companions & key terms
+  gandolph: 'gandalf',
+  gandoff: 'gandalf',
+  aragorn: 'strider',
+  striders: 'strider',
+  frodo: 'frodo',
+  legolas: 'legolas',
+  gimli: 'gimli',
+  boromir: 'boromir',
+  merry: 'merry',
+  mary: 'merry',
+  marry: 'merry',
+  pippin: 'pippin',
+  pipin: 'pippin',
+  gollum: 'gollum',
+  golem: 'gollum',
+  column: 'gollum',
+  sarumon: 'saruman',
+  saruman: 'saruman',
+  mordor: 'mordor',
+  murder: 'mordor',
+  mortar: 'mordor',
+  more: 'mordor',
+  fellow: 'fellowship',
+  hunt: 'hunt',
+  hunter: 'hunt',
+  haunt: 'hunt',
+  nazgul: 'nazgul',
+  nazguls: 'nazgul',
+
+  // Common commands & phase words
+  and: 'end',
+  passed: 'pass',
+  past: 'pass',
+  path: 'pass',
+  plays: 'play',
+  place: 'play',
+  high: 'hide',
+  height: 'hide',
+  heidi: 'hide',
+  drove: 'draw',
+  raw: 'draw',
+  drawer: 'draw',
+  discarded: 'discard',
+  cancel: 'cancel',
+  council: 'cancel',
+  undo: 'undo',
+  okay: 'ok',
+  matches: 'matches',
+  match: 'matches',
+
+  // Dice numbers (1–6)
   won: '1',
+  one: '1',
   to: '2',
   too: '2',
+  two: '2',
   tree: '3',
+  three: '3',
+  free: '3',
   for: '4',
+  four: '4',
+  fore: '4',
+  five: '5',
+  fife: '5',
   sex: '6',
+  six: '6',
+  sicks: '6',
 };
 
 export function normalizeVoiceText(text: string): string {
@@ -29,6 +124,31 @@ export function normalizeVoiceText(text: string): string {
 
 function hasTokenMatch(container: string, target: string): boolean {
   return container === target || (' ' + container + ' ').includes(' ' + target + ' ');
+}
+
+function levenshtein(a: string, b: string): number {
+    const m = a.length;
+    const n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    const prev = new Array<number>(n + 1);
+    const curr = new Array<number>(n + 1);
+    for (let j = 0; j <= n; j += 1) prev[j] = j;
+    for (let i = 1; i <= m; i += 1) {
+      curr[0] = i;
+      for (let j = 1; j <= n; j += 1) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+      }
+      for (let j = 0; j <= n; j += 1) prev[j] = curr[j]!;
+    }
+    return prev[n]!;
+  }
+
+function similarity(a: string, b: string): number {
+    const maxLen = Math.max(a.length, b.length);
+    if (maxLen === 0) return 1;
+    return 1 - levenshtein(a, b) / maxLen;
 }
 
 export function matchVoiceCommand(transcript: string, commands: VoiceCommandCandidate[]): string | null {
@@ -102,6 +222,32 @@ export function matchVoiceCommand(transcript: string, commands: VoiceCommandCand
       return Array.from(uniqueIds)[0]!;
     }
     return null;
+  }
+
+  // Tier 4: Fuzzy match against currently legal commands (handles vowel/STT slips like "e" vs "a")
+  let bestScore = 0;
+  let bestId: string | null = null;
+  let tied = false;
+
+  for (const cmd of normalizedCommands) {
+    let cmdBest = 0;
+    for (const phrase of cmd.phrases) {
+      // Compare full phrase similarity
+      const fullScore = similarity(normalizedTranscript, phrase);
+      if (fullScore > cmdBest) cmdBest = fullScore;
+    }
+    if (cmdBest > bestScore) {
+      bestScore = cmdBest;
+      bestId = cmd.id;
+      tied = false;
+    } else if (cmdBest === bestScore && cmd.id !== bestId) {
+      tied = true;
+    }
+  }
+
+  // Require >= 0.72 similarity (e.g. "and phase" vs "end phase" = 0.89, "mister" vs "muster" = 0.83)
+  if (!tied && bestId !== null && bestScore >= 0.72) {
+    return bestId;
   }
 
   return null;
