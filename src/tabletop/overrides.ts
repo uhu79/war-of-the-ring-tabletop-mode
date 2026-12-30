@@ -678,14 +678,14 @@ export function resyncRecoverDraws(state: GameState, aiSide: Side, turn: number)
     return cached;
   }
   const draws = recoverDrawsByTurn.get(turn);
-  const expectedCount = recoverExpectedCountByTurn.get(turn) ?? 4;
-  recoverDrawsByTurn.delete(turn);
-  recoverExpectedCountByTurn.delete(turn);
+  const expectedCount = recoverExpectedCountByTurn.get(turn) ?? 0;
   const promptPrefix = `recover-draw-${turn}-`;
   if (!tabletopOverrideQueue.enabled || !draws) {
     syncAiHandSlots(state, aiSide);
     return { synced: 0, missing: expectedCount };
   }
+  recoverDrawsByTurn.delete(turn);
+  recoverExpectedCountByTurn.delete(turn);
 
   const humanSide = otherSide(aiSide);
   const completed = new Set<CardDrawOverride>();
@@ -741,6 +741,9 @@ export function resyncOpeningHand(state: GameState, aiSide: Side): OpeningHandRe
     const out = cachedOpeningResult;
     cachedOpeningResult = null;
     return out;
+  }
+  if (tabletopOverrideQueue.cardDraws.length === 0) {
+    return { synced: 0, missing: 0 };
   }
 
   const slotKey = (side: Side, deck: Deck): string => `${side}:${deck}`;

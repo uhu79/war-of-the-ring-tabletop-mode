@@ -73,11 +73,15 @@ const drawTotal = (s: GameState): number =>
   (['fp', 'shadow'] as Side[]).reduce((n, side) => n + s.cards[side].draw.character.length + s.cards[side].draw.strategy.length, 0);
 const fingerprint = (s: GameState): string => `${s.rngState}|${drawTotal(s)}`;
 
+let unsubscribeActivePrompts: (() => void) | null = null;
+
 export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mordor'; aiSide?: Side; resume?: LocalSave } = {}): GameClientApi {
   installTabletopRngInterceptor();
   setPhysicalCombatRollQueuedHandler(null);
   setPendingDrawsCanceledHandler(null);
   setPromptClearHandler(null);
+  unsubscribeActivePrompts?.();
+  unsubscribeActivePrompts = null;
   clearPrompts();
   const resume = opts.resume ?? null;
   if (!resume) resetTabletopCardTracking();
@@ -157,6 +161,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
           ? resyncOpeningHandState(state, aiSide)
           : resyncRecoverDraws(state, aiSide, turn);
       persistNow();
+      notifyStateListeners();
       return result;
     }
     : undefined;
@@ -497,7 +502,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     pendingCombatReplay = null;
     notifyStateListeners();
   });
-  subscribePrompts(() => {
+  unsubscribeActivePrompts = subscribePrompts(() => {
     const wasCleared = promptsJustCleared;
     promptsJustCleared = false;
     if (!tabletopOverrideQueue.enabled || !aiSide) return;

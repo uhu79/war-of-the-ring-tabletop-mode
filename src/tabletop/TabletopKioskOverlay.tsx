@@ -1043,7 +1043,9 @@ export function TabletopKioskOverlay({
       });
       return;
     }
-    const completedRecoverTurn = recoverWizardTurn !== null && activeRecoverTurn !== recoverWizardTurn
+    const completedRecoverTurn = recoverWizardTurn !== null 
+      && activeRecoverTurn !== recoverWizardTurn
+      && activePrompt?.id.startsWith('recover-draw-${recoverWizardTurn}-') != true
       ? recoverWizardTurn
       : null;
     if (completedRecoverTurn === null && (!wizardRunning || activePrompt !== null)) return;
