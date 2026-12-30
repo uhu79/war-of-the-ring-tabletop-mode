@@ -335,7 +335,8 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
     const hasPhysicalCombatDice = tabletopOverrideQueue.enabled && (diceConfig.human || diceConfig.ai);
     if (tabletopOverrideQueue.enabled) {
       const overrideSnapshot = snapshotTabletopOverrideQueue();
-      beginRngCapture();
+      const shouldCaptureRng = !aiSide || actor !== aiSide;
+      if (shouldCaptureRng) beginRngCapture();
       const previewState = (() => {
         try {
           return wotrAdapter.applyAction(clone(beforeState), action, actor);
@@ -343,7 +344,7 @@ export function makeLocalClient(seed: number, opts: { scenario?: 'combat' | 'mor
           restoreTabletopOverrideQueue(overrideSnapshot);
         }
       })();
-      const rngRequests = endRngCapture();
+      const rngRequests = shouldCaptureRng ? endRngCapture() : [];
       const missingCombat = hasPhysicalCombatDice
         ? missingPhysicalCombatRolls(beforeState, previewState)
         : [];

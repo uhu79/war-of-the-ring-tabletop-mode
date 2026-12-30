@@ -743,21 +743,6 @@ export function TabletopKioskOverlay({
             handleStartRoundDraws();
           },
         },
-        {
-          candidate: { id: 'round-cancel', phrases: ['cancel'] },
-          run: () => {
-            setShowRoundIntro(false);
-            if (targetTurn !== null) {
-              setRoundIntroDismissedTurn(targetTurn);
-            }
-            clearPrompts();
-            cancelPendingDrawSwaps();
-            setWizardRunning(false);
-            setRecoverWizardTurn(null);
-            setMidDrawPrompt(null);
-            setOpeningStatus(`Round ${targetTurn ?? ''} draw scan canceled`);
-          },
-        },
       ];
       const matched = matchVoiceCommand(transcript, roundCommands.map((c) => c.candidate));
       if (matched) {
@@ -1394,22 +1379,6 @@ export function TabletopKioskOverlay({
             Ready to draw and scan Event cards for Round {displayRoundTurn}.
           </div>
           <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-            <button
-              type="button"
-              onClick={() => {
-                setShowRoundIntro(false);
-                setRoundIntroDismissedTurn(displayRoundTurn);
-                clearPrompts();
-                cancelPendingDrawSwaps();
-                setWizardRunning(false);
-                setRecoverWizardTurn(null);
-                setMidDrawPrompt(null);
-                setOpeningStatus(`Round ${displayRoundTurn} draw scan canceled`);
-              }}
-              style={buttonStyle}
-            >
-              Cancel
-            </button>
             <button
               type="button"
               onClick={handleStartRoundDraws}
